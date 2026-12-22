@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doubao-web-cli"
+version = "0.1.0"
+description = "Unofficial terminal client that reuses a logged-in Doubao web session (Playwright)."
+requires-python = ">=3.10"
+dependencies = ["playwright>=1.40"]
+
+[project.scripts]
+doubao-cli = "doubao_cli:main"
+
+[tool.setuptools]
+py-modules = ["doubao_cli"]

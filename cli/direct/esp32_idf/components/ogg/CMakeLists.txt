@@ -1,0 +1,10 @@
+set(D "${CMAKE_CURRENT_LIST_DIR}/libogg-1.3.5")
+if(NOT EXISTS "${D}/src/framing.c")
+  file(SHA256 "${D}.tar.xz" HASH)
+  if(NOT HASH STREQUAL "c4d91be36fc8e54deae7575241e03f4211eb102afb3fc0775fbbc1b740016705")
+    message(FATAL_ERROR "libogg checksum mismatch")
+  endif()
+  file(ARCHIVE_EXTRACT INPUT "${D}.tar.xz" DESTINATION "${CMAKE_CURRENT_LIST_DIR}")
+endif()
+idf_component_register(SRCS "${D}/src/framing.c" "${D}/src/bitwise.c"
+  INCLUDE_DIRS "include" "${D}/include" PRIV_INCLUDE_DIRS "${D}/src")

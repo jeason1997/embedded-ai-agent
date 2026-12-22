@@ -1,0 +1,10 @@
+set(D "${CMAKE_CURRENT_LIST_DIR}/opus-1.3.1")
+if(NOT EXISTS "${D}/src/opus.c")
+  file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_LIST_DIR}/opus-1.3.1.tar.gz" DESTINATION "${CMAKE_CURRENT_LIST_DIR}")
+endif()
+file(GLOB codec "${D}/celt/*.c" "${D}/silk/*.c" "${D}/silk/fixed/*.c")
+list(FILTER codec EXCLUDE REGEX "(opus_custom_demo|dump_modes|test_unit|gen_mips|gen_modes|gen_static|gen_vectors)[.]c$")
+idf_component_register(SRCS ${codec} "${D}/src/opus.c" "${D}/src/opus_decoder.c" "${D}/src/opus_encoder.c" "${D}/src/repacketizer.c"
+ INCLUDE_DIRS "${D}/include" PRIV_INCLUDE_DIRS "${D}" "${D}/celt" "${D}/silk" "${D}/silk/fixed")
+target_compile_definitions(${COMPONENT_LIB} PRIVATE OPUS_BUILD FIXED_POINT DISABLE_FLOAT_API VAR_ARRAYS)
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error -Wno-error=maybe-uninitialized -Wno-error=stringop-overread -Wno-error=stringop-overflow -O2)
