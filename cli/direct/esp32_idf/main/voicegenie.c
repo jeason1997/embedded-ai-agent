@@ -27,7 +27,7 @@ int esp_transport_get_socket(esp_transport_handle_t t);
 
 #define VG_RX_BUFFER_SIZE 4096
 #define VG_RX_MAX_SIZE 32768
-#define VG_TX_BUFFER_SIZE 12288
+#define VG_TX_BUFFER_SIZE 2048
 #define VG_PING_INTERVAL_MS 6000
 
 struct voicegenie_client {
@@ -36,6 +36,7 @@ struct voicegenie_client {
     uint8_t *rx;
     size_t rx_cap;
     uint8_t *tx;
+    size_t tx_cap;
     char task_id[VG_WIRE_TASK_ID_MAX];
     uint64_t seq_id;
     int64_t last_tx_ms;
@@ -56,6 +57,7 @@ voicegenie_client_t *vg_client_create(void)
     client->rx = malloc(VG_RX_BUFFER_SIZE);
     client->rx_cap = VG_RX_BUFFER_SIZE;
     client->tx = malloc(VG_TX_BUFFER_SIZE);
+    client->tx_cap = VG_TX_BUFFER_SIZE;
     client->seq_id = 1;
     if (!client->rx || !client->tx) {
         free(client->rx);
@@ -203,7 +205,16 @@ static esp_err_t send_request(voicegenie_client_t *client, vg_wire_request_t *re
     if (!req->task_id && client->task_id[0]) {
         req->task_id = client->task_id;
     }
-    size_t len = vg_wire_encode_request(req, client->tx, VG_TX_BUFFER_SIZE);
+    size_t payload_len = req->payload ? strlen(req->payload) : 0;
+    size_t need = req->data_len + payload_len + 1024;
+    if (need < VG_TX_BUFFER_SIZE) need = VG_TX_BUFFER_SIZE;
+    if (need > client->tx_cap) {
+        uint8_t *grown = realloc(client->tx, need);
+        if (!grown) return ESP_ERR_NO_MEM;
+        client->tx = grown;
+        client->tx_cap = need;
+    }
+    size_t len = vg_wire_encode_request(req, client->tx, client->tx_cap);
     if (!len) {
         return ESP_ERR_INVALID_SIZE;
     }

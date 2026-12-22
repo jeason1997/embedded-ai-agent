@@ -206,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
         sent_meta = False
         try:
             ws.send(json.dumps({"type": "text", "text": text, "conversation_id": cid}, ensure_ascii=False))
-            deadline = time.time() + 80
+            deadline = time.time() + 480
             while time.time() < deadline:
                 try:
                     m = ws.recv(timeout=0.5)
@@ -215,12 +215,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(m, str):
                     continue
                 ev = json.loads(m)
-                if ev.get("type") == "assistant":
-                    answer = str(ev.get("text") or "")
+                if ev.get("type") == "delta":
+                    part = str(ev.get("text") or "")
+                    answer += part
+                    self.sse({"type": "delta", "text": part})
+                elif ev.get("type") == "assistant":
+                    # Streaming firmware sends metadata only (text arrived in
+                    # delta events). Accept legacy full-text assistant events.
+                    legacy = str(ev.get("text") or "")
                     got_cid = str(ev.get("conversation_id") or got_cid or "")
                     if got_cid and not sent_meta:
                         self.sse({"type": "meta", "conversation_id": got_cid}); sent_meta = True
-                    self.sse({"type": "delta", "text": answer})
+                    if legacy and not answer:
+                        answer = legacy
+                        self.sse({"type": "delta", "text": legacy})
                 elif ev.get("type") == "error":
                     self.sse({"type": "error", "message": str(ev.get("message") or "ESP32 error")})
                 elif ev.get("type") == "state" and ev.get("state") == "idle":
@@ -257,10 +265,10 @@ class Handler(BaseHTTPRequestHandler):
             ws = ws_connect(ESP32_WS, open_timeout=5, max_size=None)
         except Exception as e:
             self.send_json({"error": f"无法连接 ESP32：{e}"}, 502); return
-        pcm = bytearray(); err = ""
+        pcm = bytearray(); err = ""; pcm_rate = 12000
         try:
             ws.send(json.dumps({"type": "speak", "text": text}, ensure_ascii=False))
-            deadline = time.time() + 55
+            deadline = time.time() + 420
             while time.time() < deadline:
                 try:
                     m = ws.recv(timeout=0.5)
@@ -271,6 +279,8 @@ class Handler(BaseHTTPRequestHandler):
                 ev = json.loads(m)
                 if ev.get("type") == "error":
                     err = str(ev.get("message") or "ESP32 TTS error")
+                elif ev.get("type") == "state" and ev.get("state") == "speaking" and ev.get("sample_rate"):
+                    pcm_rate = int(ev.get("sample_rate") or 12000)
                 elif ev.get("type") == "state" and ev.get("state") == "idle":
                     break
             else:
@@ -285,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
         if not pcm:
             self.send_json({"error": err or "ESP32 没有返回音频"}, 502); return
         n = len(pcm)
-        wav = (b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+        wav = (b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, pcm_rate, pcm_rate * 2, 2, 16)
                + b"data" + struct.pack("<I", n) + bytes(pcm))
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav")

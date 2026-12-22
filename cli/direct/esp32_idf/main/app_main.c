@@ -259,6 +259,9 @@ typedef struct {
     size_t answer_cap;
     size_t answer_len;
     bool answer_truncated;
+    app_chat_delta_cb_t delta_cb;
+    void *delta_ctx;
+    bool delta_failed;
 } sse_ctx_t;
 
 static sse_ctx_t s_sse;
@@ -329,7 +332,11 @@ static void process_sse_line(const char *line) {
                     printf("%s", text);
                     fflush(stdout);
                     s_sse.answer_chars += (int)strlen(text);
-                    if (s_sse.answer_buf && s_sse.answer_cap > 1 &&
+                    if (s_sse.delta_cb) {
+                        if (!s_sse.delta_failed && !s_sse.delta_cb(text, s_sse.delta_ctx)) {
+                            s_sse.delta_failed = true;
+                        }
+                    } else if (s_sse.answer_buf && s_sse.answer_cap > 1 &&
                         s_sse.answer_len < s_sse.answer_cap - 1) {
                         size_t room = s_sse.answer_cap - 1 - s_sse.answer_len;
                         size_t add = strlen(text);
@@ -398,13 +405,16 @@ static void trim_partial_utf8(char *buf, size_t *len) {
 }
 
 /* returns true if an answer/error response was received */
-static bool chat_once_ex(const char *text, char *answer, size_t answer_cap, size_t *answer_len) {
+static bool chat_once_ex(const char *text, char *answer, size_t answer_cap, size_t *answer_len,
+                         app_chat_delta_cb_t delta_cb, void *delta_ctx) {
     if (answer_len) *answer_len = 0;
     if (answer && answer_cap) answer[0] = '\0';
     if (s_chat_mutex) xSemaphoreTake(s_chat_mutex, portMAX_DELAY);
     memset(&s_sse, 0, sizeof(s_sse));
     s_sse.answer_buf = answer;
     s_sse.answer_cap = answer && answer_cap ? answer_cap : 0;
+    s_sse.delta_cb = delta_cb;
+    s_sse.delta_ctx = delta_ctx;
     bool ok = false;
     chat_scratch_t *w = calloc(1, sizeof(*w));
     if (!w) {
@@ -476,7 +486,7 @@ static bool chat_once_ex(const char *text, char *answer, size_t answer_cap, size
         copy_str(s_cid, sizeof(s_cid), s_sse.conversation_id);
         save_cid();
     }
-    if (s_sse.answer_chars == 0) {
+    if (s_sse.answer_chars == 0 || s_sse.delta_failed) {
         printf("[warn] 未解析到回答文本 (done=%d)\n", s_sse.done ? 1 : 0);
         goto done;
     }
@@ -493,11 +503,16 @@ done:
 }
 
 static bool chat_once(const char *text) {
-    return chat_once_ex(text, NULL, 0, NULL);
+    return chat_once_ex(text, NULL, 0, NULL, NULL, NULL);
 }
 
 bool app_doubao_chat_collect(const char *text, char *answer, size_t answer_cap, size_t *out_len) {
-    return chat_once_ex(text, answer, answer_cap, out_len);
+    return chat_once_ex(text, answer, answer_cap, out_len, NULL, NULL);
+}
+
+bool app_doubao_chat_stream(const char *text, app_chat_delta_cb_t cb, void *ctx) {
+    if (!cb) return false;
+    return chat_once_ex(text, NULL, 0, NULL, cb, ctx);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -596,10 +611,11 @@ void app_main(void) {
     s_chat_mutex = xSemaphoreCreateMutex();
     nvs_init_and_load();
     wifi_init_sta();
+    esp_wifi_set_ps(WIFI_PS_NONE);
     xTaskCreate(wifi_watchdog_task, "wifi_wd", 2048, NULL, 3, NULL);
     sync_time();
     if (voice_engine_init() == ESP_OK) {
-        printf("[audio] voice bridge ready: ws://%s:8080/ws (TTS PCM = 24 kHz mono S16LE)\n",
+        printf("[audio] voice bridge ready: ws://%s:8080/ws (TTS PCM mono S16LE, rate in speaking event)\n",
                s_ip[0] ? s_ip : "?");
     } else {
         printf("[audio] voice engine init failed\n");

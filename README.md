@@ -48,16 +48,17 @@ embedded-ai-agent/
 - 原版深浅色布局、标题、输入框、麦克风/发送按钮、侧栏、历史分页均保留；只增加事件绑定，不添加任何可见提示或控件。
 - `/api/chat` 兼容转发到 ESP32 文本处理：`thinking` → `assistant` → 板端 `speaking` + PCM → `idle`；后端转成原版 SSE `meta/delta/error/done`，完成后才把已显示问答写入本机历史缓存。
 - `/api/tts` 仅作为 ESP32 `speak` 的 WAV 封装代理；PC 无 TTS/ASR/LLM 代码、无账号依赖。原版历史 `/api/conversations`、`/api/messages/<cid>` 读取 `web/data` JSONL。
-- 麦克风按钮按需连接 ESP32（空闲即关闭，避免与文字转发争用通知 fd）；语音由 ESP32 发送 `state/partial/transcript/assistant/error` 与 24 kHz PCM。35 秒无事件 watchdog 自动取消恢复；ESP32 掉 WiFi 自动重连，60 秒仍离线自动重启。
+- 麦克风按钮按需连接 ESP32（空闲即关闭，避免与文字转发争用通知 fd）；语音由 ESP32 发送 `state/partial/transcript/assistant/delta/error` 与单声道 S16LE PCM（当前输出 12 kHz，`speaking.sample_rate` 动态告知，前端按该采样率建 AudioBuffer）。1 秒初始抖动缓冲；watchdog 自动取消恢复；掉 WiFi 自动重连，60 秒仍离线自重启。
 
 ### ESP32 原生固件（`cli/direct/esp32_idf`）
 - ESP-IDF v5.3.5，ESP32-C3，4 MB Flash，无 PSRAM。
 - WiFi 连接、SNTP 校时、串口实时中文交互（UTF-8、回显、退格、代码块等）。
 - 豆包直连：纯 C `a_bogus`（与 Python 实现逐字节比对）、HTTP SSE 文字对话、图像技能。
 - voicegenie 实时语音（`voicegenie*.c`）：`StartTask → StartSession(request_type=3) → TaskRequest(PCM)` 流式 ASR，`request_type=5` 的纯文本 `BidirectionalTTS/EndTTS`，自动处理心跳、TaskRequest 序号与错误事件。真实 C3 上每 16 个 20 ms 帧合并为一个 10,240 B `TaskRequest`（实测服务端接受 2,560–10,240 B 批量，避免小 TLS 记录吞吐不足）；TTS 接收缓冲按单帧长度动态扩容（实测短句在单个 `TTSResponse` 中返回约 8.4 KiB Ogg）。
-- 板端 Ogg/Opus 解码（`ogg_opus_decoder.c`）：逐页流式解析 Ogg/lacing/续包（只保留当前单页，不缓存整段合成音频）、处理 `OpusHead` 预跳过，调用固定点 `libopus 1.3.1` 解码为 24 kHz 单声道 PCM；为省 C3 内存，不复用 libogg 庞大的解复用状态。
-- 语音引擎（`voice_engine.c`）：一次只占用一条 TLS/WebSocket/HTTP 通道；WebSocket `text` 由 ESP32 调豆包对话+TTS，`speak` 由 ESP32 只做 TextTTS+Opus 解码，`start/PCM/stop` 做 ASR→对话→TTS；文本/语音/朗读共享同一串行 worker 与 conversation_id。`index.html` 通过 `EMBED_TXTFILES` 嵌入固件并由 `esp_http_server` 在 `/` 提供（仅作静态页；文字/语音请用 8765 后端或 WS 客户端）。
-- `esp_http_server` WebSocket 音频入口：`ws://<esp-ip>:8080/ws`。上行：`{"type":"start"}` 建链握手 + 16 kHz 单声道 S16LE 麦克风 PCM（调试页按 30 ms/480 样本/960 B 分块，停止时刷出尾块）；下行：豆包回答在板端解码后的 24 kHz 单声道 S16LE PCM，同时发送 JSON 状态/识别文本。`sdkconfig.defaults` 把 lwIP TCP 收发窗口从默认 5760 B 调到 32 KiB，解决浏览器实时流在 C3 上因小窗口/延迟 ACK 造成的入站吞吐不足。
+- 板端 Ogg/Opus 解码：逐页流式解析、处理 OpusHead pre_skip，固定点 libopus 解码为单声道 PCM；短句/长回答统一走逐句流式，不缓存整篇音频。
+- **有界流式语音流水线（`voice_engine.c`）**：豆包 SSE 的每个文字增量即时经 WS `delta` 发给浏览器；同一条带内 HTTPS 与 TTS WSS 不能同时驻留 C3（会 mbedtls alloc fail），所以增量同时写入独立 `tts_spool` 数据分区。HTTPS 结束释放 TLS 后，固定 181 B 句子缓冲从 flash 分块读取→过滤 Markdown 标记→按标点/最大 180 B 切句→每句独立 TextTTS→libopus 解码→完整二进制 WebSocket 帧按约 1.25×实时速率发送，发送后立即复用句子缓冲。最终 assistant 事件只带 conversation_id，全文由浏览器累积的 delta 得到；`web/server.py` 把 delta 转为原版 SSE 并累积保存显示历史。
+- 分区：3 MiB factory + 960 KiB `tts_spool`（0x310000..0x400000）；回答全文不占 ESP32 堆。TTS 会话结束即释放其 TLS/RX 缓冲；2 路 TLS 不重叠。为给 lwIP 留足 TX 空间，voicegenie TX 缓冲按请求大小动态分配（TTS 约2 KiB，ASR TaskRequest 才增长到约12 KiB），HTTPD WebSocket 开 TCP_NODELAY，WiFi 关闭省电。
+- `esp_http_server` WebSocket：`ws://<esp-ip>:8080/ws`。语音上行16 kHz PCM；下行单声道 S16LE PCM当前12 kHz（`speaking.sample_rate`），浏览器/后端按事件采样率播放或封装 WAV。文字下行是 `delta` 流式增量；实测约300汉字回答9句全部 `ended=1 failed=0`，全文完整显示、58.5 s音频到 `idle`。
 - 板载 I2S 前端：INMP441（32-bit 左slot、16 kHz）采集，能量门限 + 尾音静音自动断句，MAX98357A（16-bit 立体声帧、24 kHz）播放；引脚和门限全部在 `device_config.h` 配置，默认示例引脚见 [docs/VOICE.md](docs/VOICE.md)。
 - 串口命令：`/talk` 开始一轮板载语音对话，`/stop` 提前结束采集；原有文字输入、`/new`、`/id` 保留。
 - 构建使用自定义 3 MiB factory 分区（`partitions.csv`）；**默认 `AUDIO_I2S_ENABLED 0`，即浏览器 `/ws` 作为虚拟麦克风/扬声器，无需接 I2S 硬件**。以后接上 INMP441/MAX98357A，把该宏改为 `1` 即可同时保留 Web 前端并启用板载 `/talk`。实测 C3 上 Web 单轮最低剩余堆约 37–55 KiB（解码器/Ogg 接收同时存在时）；每轮结束全部回收，连续短句与两遍长句多轮无泄漏。

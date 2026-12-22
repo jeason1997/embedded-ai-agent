@@ -1,6 +1,7 @@
 #include "voice_engine.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include "esp_err.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -24,6 +26,7 @@
 #include "freertos/task.h"
 #include "ogg_opus_decoder.h"
 #include "voicegenie.h"
+#include "lwip/sockets.h"
 
 #if AUDIO_I2S_ENABLED
 #include "driver/i2s_std.h"
@@ -75,19 +78,18 @@ static const char *TAG = "voice";
 #endif
 
 #define VOICE_ASR_RATE 16000
-#define VOICE_TTS_RATE 24000
+#define VOICE_TTS_RATE 12000
 #define VOICE_ASR_FRAME_SAMPLES 320 /* 20 ms @ 16 kHz */
 #define VOICE_ASR_FRAME_BYTES (VOICE_ASR_FRAME_SAMPLES * 2)
 #define VOICE_ASR_UPLINK_FRAMES 16 /* batch 320 ms of audio per TaskRequest */
 #define VOICE_ASR_UPLINK_BYTES (VOICE_ASR_FRAME_BYTES * VOICE_ASR_UPLINK_FRAMES)
 #define VOICE_ASR_MAX_FRAMES 1250  /* 25 s, matches voice_max_seconds */
 #define VOICE_ASR_TEXT_MAX 1024
-#define VOICE_TTS_TEXT_MAX 800
-#define VOICE_ANSWER_MAX 2048
+#define VOICE_TTS_SENTENCE_MAX 180
 #define VOICE_TEXT_INPUT_MAX 1800
 #define VOICE_PROMPT_MAX (VOICE_ASR_TEXT_MAX + 192)
 #define VOICE_WEB_STREAM_SIZE 32768
-#define VOICE_TTS_TIMEOUT_MS 45000
+#define VOICE_TTS_TIMEOUT_MS 90000
 #define VOICE_ASR_FINISH_TIMEOUT_MS 20000
 #define VOICE_WORKER_STACK 12288
 
@@ -322,15 +324,20 @@ static void notify_error(voice_source_t source, const char *message)
 
 static void notify_assistant(voice_source_t source, const char *text, const char *conversation_id)
 {
-    if (source != SRC_WEB || !text) return;
+    if (source != SRC_WEB) return;
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
     cJSON_AddStringToObject(root, "type", "assistant");
-    cJSON_AddStringToObject(root, "text", text);
+    if (text && text[0]) cJSON_AddStringToObject(root, "text", text);
     if (conversation_id && conversation_id[0]) {
         cJSON_AddStringToObject(root, "conversation_id", conversation_id);
     }
     ws_send_json(root);
+}
+
+static void notify_delta(voice_source_t source, const char *text)
+{
+    if (source == SRC_WEB && text && text[0]) notify_text(source, "delta", text);
 }
 
 extern const char index_html_start[] asm("_binary_index_html_start");
@@ -480,6 +487,8 @@ void voice_engine_web_connected(int fd)
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    int nodelay = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     /* A late/reconnected tab must not steal notifications from an active turn. */
     if (s_ws_fd < 0 || !s_busy) {
         s_ws_fd = fd;
@@ -1427,6 +1436,52 @@ typedef struct {
     int error;
 } tts_output_t;
 
+/* httpd_ws_send_frame_async does not loop over partial nonblocking writes.
+ * Send each complete binary WebSocket frame ourselves so a full TCP buffer
+ * cannot truncate a PCM frame and corrupt the browser side stream. */
+static bool ws_binary_send_all(int fd, const uint8_t *data, size_t len)
+{
+    uint8_t header[4];
+    header[0] = 0x82; /* FIN + binary */
+    size_t hlen;
+    if (len <= 125) {
+        header[1] = (uint8_t)len;
+        hlen = 2;
+    } else if (len <= 65535) {
+        header[1] = 126;
+        header[2] = (uint8_t)(len >> 8);
+        header[3] = (uint8_t)len;
+        hlen = 4;
+    } else {
+        return false;
+    }
+    int stalls = 0;
+    for (int part = 0; part < 2; part++) {
+        const uint8_t *p = part == 0 ? header : data;
+        size_t left = part == 0 ? hlen : len;
+        while (left > 0) {
+            int n = send(fd, p, left, MSG_DONTWAIT);
+            if (n > 0) {
+                p += n;
+                left -= (size_t)n;
+                stalls = 0;
+                continue;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+            if (++stalls > 1500) { /* ~15 s transient backpressure */
+                ESP_LOGW(TAG, "web PCM send stalled fd=%d errno=%d", fd, errno);
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            int owner_fd = s_ws_fd;
+            xSemaphoreGive(s_lock);
+            if (owner_fd != fd) return false;
+        }
+    }
+    return true;
+}
+
 static int output_pcm(voice_source_t source, const int16_t *pcm, size_t samples)
 {
     if (source == SRC_WEB) {
@@ -1441,18 +1496,15 @@ static int output_pcm(voice_source_t source, const int16_t *pcm, size_t samples)
         size_t left = samples;
         while (left > 0) {
             size_t chunk = left > 480 ? 480 : left;
-            httpd_ws_frame_t frame;
-            memset(&frame, 0, sizeof(frame));
-            frame.final = true;
-            frame.type = HTTPD_WS_TYPE_BINARY;
-            frame.payload = (uint8_t *)p;
-            frame.len = chunk * sizeof(int16_t);
-            esp_err_t err = httpd_ws_send_frame_async(s_httpd, fd, &frame);
-            if (err != ESP_OK) {
-                return -1;
-            }
+            if (!ws_binary_send_all(fd, (const uint8_t *)p, chunk * sizeof(int16_t))) return -1;
             p += chunk;
             left -= chunk;
+            /* Deliver at ~1.25x real time. This stays below the observed
+             * sustainable WiFi rate, avoids filling lwIP's send buffer while
+             * the next TTS session is being negotiated, and still grows the
+             * browser's WebAudio queue so short TTS handshake gaps are inaudible. */
+            TickType_t pace = pdMS_TO_TICKS((chunk + 14) / 15);
+            vTaskDelay(pace ? pace : 1);
         }
         return 0;
     }
@@ -1476,7 +1528,7 @@ static int tts_pcm_callback(const int16_t *pcm, size_t samples, void *ctx)
     return ret;
 }
 
-static bool run_tts(voice_source_t source, const char *text)
+static bool run_tts_once(voice_source_t source, const char *text)
 {
     voice_source_t notify_source = source;
     char *session_json = malloc(1536);
@@ -1695,126 +1747,258 @@ static bool run_tts(voice_source_t source, const char *text)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Voice turn worker                                                          */
+/* Streaming chat -> sentence TTS -> Opus decode -> PCM                      */
 /* -------------------------------------------------------------------------- */
+typedef struct {
+    voice_source_t source;
+    char sentence[VOICE_TTS_SENTENCE_MAX + 1];
+    size_t len;
+    bool emit_delta;
+    bool any_text;
+    bool failed;
+    uint32_t sentences_spoken;
+} tts_stream_t;
+
+static bool stream_flush_sentence(tts_stream_t *st)
+{
+    while (st->len > 0 && st->sentence[st->len - 1] == ' ') st->len--;
+    if (st->len == 0) return true;
+    st->sentence[st->len] = '\0';
+    st->sentences_spoken++;
+    ESP_LOGI(TAG, "TTS sentence %u (%u bytes, heap=%u)", (unsigned)st->sentences_spoken,
+             (unsigned)st->len, (unsigned)esp_get_free_heap_size());
+    bool ok = run_tts_once(st->source, st->sentence);
+    st->len = 0;
+    st->sentence[0] = '\0'; /* sentence storage is reused immediately */
+    if (!ok) st->failed = true;
+    else vTaskDelay(pdMS_TO_TICKS(150)); /* let WiFi/TCP drain between TLS sessions */
+    return ok;
+}
+
+static bool utf8_punct(const char *s, size_t len, bool *strong)
+{
+    unsigned char c = (unsigned char)s[len - 1];
+    *strong = true;
+    if (c == '.' || c == '!' || c == '?' || c == ';') return true;
+    if (len >= 3) {
+        const unsigned char *p = (const unsigned char *)s + len - 3;
+        if (p[0] == 0xE3 && p[1] == 0x80 && p[2] == 0x82) return true; /* 。 */
+        if (p[0] == 0xEF && p[1] == 0xBC &&
+            (p[2] == 0x81 || p[2] == 0x9F || p[2] == 0x9B)) return true; /* ！？； */
+        if (p[0] == 0xEF && p[1] == 0xBC && (p[2] == 0x8C || p[2] == 0x9A)) {
+            *strong = false;
+            return true; /* ，： can start playback a little earlier */
+        }
+    }
+    *strong = false;
+    return c == ',' || c == ':';
+}
+
+static bool stream_append(tts_stream_t *st, const char *delta)
+{
+    for (const unsigned char *p = (const unsigned char *)delta; *p;) {
+        size_t clen = 1;
+        if ((*p & 0xE0) == 0xC0) clen = 2;
+        else if ((*p & 0xF0) == 0xE0) clen = 3;
+        else if ((*p & 0xF8) == 0xF0) clen = 4;
+        if ((*p & 0xC0) == 0x80 || clen > 4) { p++; continue; }
+        bool ascii = clen == 1;
+        unsigned char c = *p;
+        bool skip = ascii && (c == '`' || c == '*' || c == '(' || c == ')');
+        if (clen == 3 && p[0] == 0xEF && p[1] == 0xBC && (p[2] == 0x88 || p[2] == 0x89)) {
+            skip = true; /* full-width parentheses are not useful TTS text */
+        }
+        if (skip) { p += clen; continue; }
+        bool newline = ascii && (c == '\n' || c == '\r');
+        if (ascii && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+            /* normalize markdown whitespace to one spoken space */
+            if (st->len > 0 && st->sentence[st->len - 1] != ' ') {
+                if (st->len + 1 > VOICE_TTS_SENTENCE_MAX && !stream_flush_sentence(st)) return false;
+                st->sentence[st->len++] = ' ';
+            }
+        } else {
+            if (st->len + clen > VOICE_TTS_SENTENCE_MAX && !stream_flush_sentence(st)) return false;
+            memcpy(st->sentence + st->len, p, clen);
+            st->len += clen;
+            bool strong = false;
+            if (utf8_punct(st->sentence, st->len, &strong) &&
+                (strong || st->len >= VOICE_TTS_SENTENCE_MAX / 2)) {
+                if (!stream_flush_sentence(st)) return false;
+            } else if (newline) {
+                if (!stream_flush_sentence(st)) return false;
+            }
+        }
+        p += clen;
+    }
+    return true;
+}
+
+/*
+ * The chat HTTPS TLS connection and a voicegenie TTS TLS connection cannot be
+ * resident at the same time on a PSRAM-less C3 (observed mbedtls_ssl_setup
+ * -0x7F00 with <48 KiB free while SSE was still active). Therefore the SSE
+ * producer spools only the compact answer text to a dedicated raw flash
+ * partition, streaming deltas to the browser immediately. When the HTTPS
+ * client is destroyed, the TTS consumer reads that spool in <=192-byte pieces,
+ * flushes one bounded sentence buffer at a time, and reuses the same ~181-byte
+ * RAM buffer for every sentence. Heap no longer grows with answer length.
+ */
+#define SPOOL_SECTOR_SIZE 4096
+#define SPOOL_READ_CHUNK 192
+static const esp_partition_t *s_spool;
+static size_t s_spool_len, s_spool_erased;
+
+static bool spool_begin(void)
+{
+    s_spool = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "tts_spool");
+    s_spool_len = 0;
+    s_spool_erased = 0;
+    if (!s_spool) {
+        ESP_LOGE(TAG, "tts_spool partition missing");
+        notify_error(SRC_WEB, "缺少 TTS 流式分区，请重新烧录分区表");
+        return false;
+    }
+    return true;
+}
+
+static bool spool_append(const char *data, size_t len)
+{
+    if (!s_spool || len == 0) return s_spool != NULL;
+    if (len > s_spool->size - s_spool_len) return false;
+    size_t need = s_spool_len + len;
+    while (s_spool_erased < need) {
+        if (esp_partition_erase_range(s_spool, s_spool_erased, SPOOL_SECTOR_SIZE) != ESP_OK) return false;
+        s_spool_erased += SPOOL_SECTOR_SIZE;
+    }
+    if (esp_partition_write(s_spool, s_spool_len, data, len) != ESP_OK) return false;
+    s_spool_len += len;
+    return true;
+}
+
+static bool stream_delta_cb(const char *delta, void *arg)
+{
+    tts_stream_t *st = (tts_stream_t *)arg;
+    if (!delta || !delta[0]) return true;
+    st->any_text = true;
+    if (st->emit_delta) notify_delta(st->source, delta);
+    return spool_append(delta, strlen(delta));
+}
+
+static bool spool_speak(voice_source_t source, uint32_t *sentences_out)
+{
+    tts_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.source = source;
+    st.emit_delta = false;
+    char chunk[SPOOL_READ_CHUNK + 1];
+    size_t off = 0;
+    while (off < s_spool_len) {
+        size_t n = s_spool_len - off;
+        if (n > SPOOL_READ_CHUNK) n = SPOOL_READ_CHUNK;
+        if (esp_partition_read(s_spool, off, chunk, n) != ESP_OK) {
+            notify_error(source, "读取语音流式缓存失败");
+            return false;
+        }
+        chunk[n] = '\0';
+        size_t use = n;
+        trim_utf8_tail(chunk, &use); /* do not split a codepoint at chunk boundary */
+        if (use == 0) break;
+        st.any_text = true;
+        if (!stream_append(&st, chunk) || st.failed) return false;
+        off += use;
+    }
+    bool ok = stream_flush_sentence(&st) && !st.failed;
+    if (sentences_out) *sentences_out = st.sentences_spoken;
+    return ok;
+}
+
+static bool stream_run_chat(voice_source_t source, const char *prompt, bool emit_delta,
+                            uint32_t *sentences_out)
+{
+    tts_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.source = source;
+    st.emit_delta = emit_delta;
+    if (!spool_begin()) return false;
+    bool ok = app_doubao_chat_stream(prompt, stream_delta_cb, &st);
+    if (!ok) {
+        ESP_LOGE(TAG, "streaming chat failed (any_text=%d, spool=%u)", st.any_text ? 1 : 0,
+                 (unsigned)s_spool_len);
+        notify_error(source, "豆包文字回答失败或流式缓存写入失败");
+        return false;
+    }
+    if (!st.any_text || s_spool_len == 0) {
+        notify_error(source, "豆包没有返回文字回答");
+        return false;
+    }
+    ESP_LOGI(TAG, "chat stream finished: spool=%u bytes, heap=%u; starting sentence TTS",
+             (unsigned)s_spool_len, (unsigned)esp_get_free_heap_size());
+    return spool_speak(source, sentences_out);
+}
 
 static void run_voice_turn(voice_source_t source)
 {
     char *transcript = calloc(VOICE_ASR_TEXT_MAX, 1);
     char *prompt = calloc(VOICE_PROMPT_MAX, 1);
-    char *answer = calloc(VOICE_ANSWER_MAX, 1);
-    char *tts_text = calloc(VOICE_TTS_TEXT_MAX + 1, 1);
-    if (!transcript || !prompt || !answer || !tts_text) {
+    if (!transcript || !prompt) {
         free(transcript);
         free(prompt);
-        free(answer);
-        free(tts_text);
         notify_error(source, "内存不足，无法开始语音对话");
         notify_state(source, "idle", "就绪");
         return;
     }
-
     ESP_LOGI(TAG, "voice turn start (source=%s, heap=%u)",
              source == SRC_WEB ? "web" : "i2s", (unsigned)esp_get_free_heap_size());
-    if (!run_asr(source, transcript, VOICE_ASR_TEXT_MAX)) {
-        notify_state(source, "idle", "就绪");
-        goto done;
-    }
-
-    notify_state(source, "thinking", "正在思考…");
-    snprintf(prompt, VOICE_PROMPT_MAX,
-             "请用简洁、自然的口语直接回答，适合语音播报。不要使用 Markdown、代码块、列表、"
-             "表情符号或链接。\n用户说：%s",
-             transcript);
-    size_t answer_len = 0;
-    bool chat_ok = app_doubao_chat_collect(prompt, answer, VOICE_ANSWER_MAX, &answer_len);
-    if (!chat_ok || answer[0] == '\0') {
-        ESP_LOGE(TAG, "voice chat failed or returned empty answer");
-        notify_error(source, "豆包文字回答失败");
-        notify_state(source, "idle", "就绪");
-        goto done;
-    }
-    trim_utf8_tail(answer, &answer_len);
-    notify_assistant(source, answer, app_doubao_current_conversation_id());
-    prepare_tts_text(answer, tts_text, VOICE_TTS_TEXT_MAX + 1);
-    if (tts_text[0] == '\0') {
-        notify_error(source, "回答没有可朗读的文本");
-        notify_state(source, "idle", "就绪");
-        goto done;
-    }
-    ESP_LOGI(TAG, "assistant answer (%u bytes), TTS text (%u bytes)", (unsigned)answer_len,
-             (unsigned)strlen(tts_text));
-
-    if (run_tts(source, tts_text)) {
-        ESP_LOGI(TAG, "voice turn complete (heap=%u)", (unsigned)esp_get_free_heap_size());
-    } else {
-        ESP_LOGW(TAG, "voice turn ended with TTS error");
+    if (run_asr(source, transcript, VOICE_ASR_TEXT_MAX)) {
+        notify_state(source, "thinking", "正在思考…");
+        snprintf(prompt, VOICE_PROMPT_MAX,
+                 "请用简洁、自然的口语直接回答，适合语音播报。不要使用 Markdown、代码块、列表、"
+                 "表情符号或链接。\n用户说：%s", transcript);
+        uint32_t n = 0;
+        if (stream_run_chat(source, prompt, true, &n)) {
+            ESP_LOGI(TAG, "voice turn complete: %u sentences, heap=%u", (unsigned)n,
+                     (unsigned)esp_get_free_heap_size());
+        } else {
+            ESP_LOGW(TAG, "voice turn ended with streaming error");
+        }
+        notify_assistant(source, NULL, app_doubao_current_conversation_id());
     }
     notify_state(source, "idle", "就绪");
-
-done:
     free(transcript);
     free(prompt);
-    free(answer);
-    free(tts_text);
 }
 
 static void run_text_turn(const char *user_text)
 {
-    char *answer = calloc(VOICE_ANSWER_MAX, 1);
-    char *tts_text = calloc(VOICE_TTS_TEXT_MAX + 1, 1);
-    if (!answer || !tts_text) {
-        free(answer);
-        free(tts_text);
-        notify_error(SRC_WEB, "内存不足");
-        notify_state(SRC_WEB, "idle", "就绪");
-        return;
-    }
-    ESP_LOGI(TAG, "text turn start (%u bytes, heap=%u)", (unsigned)strlen(user_text),
+    ESP_LOGI(TAG, "text stream start (%u bytes, heap=%u)", (unsigned)strlen(user_text),
              (unsigned)esp_get_free_heap_size());
     notify_state(SRC_WEB, "thinking", "正在思考…");
-    size_t answer_len = 0;
-    bool ok = app_doubao_chat_collect(user_text, answer, VOICE_ANSWER_MAX, &answer_len);
-    if (!ok || !answer[0]) {
-        notify_error(SRC_WEB, "豆包文字回答失败");
-        notify_state(SRC_WEB, "idle", "就绪");
-        goto done;
-    }
-    trim_utf8_tail(answer, &answer_len);
-    notify_assistant(SRC_WEB, answer, app_doubao_current_conversation_id());
-    prepare_tts_text(answer, tts_text, VOICE_TTS_TEXT_MAX + 1);
-    if (tts_text[0]) {
-        if (run_tts(SRC_WEB, tts_text)) {
-            ESP_LOGI(TAG, "text turn complete (heap=%u)", (unsigned)esp_get_free_heap_size());
-        } else {
-            ESP_LOGW(TAG, "text turn ended with TTS error");
-        }
+    uint32_t n = 0;
+    if (stream_run_chat(SRC_WEB, user_text, true, &n)) {
+        notify_assistant(SRC_WEB, NULL, app_doubao_current_conversation_id());
+        ESP_LOGI(TAG, "text turn complete: %u sentences, heap=%u", (unsigned)n,
+                 (unsigned)esp_get_free_heap_size());
+    } else {
+        notify_assistant(SRC_WEB, NULL, app_doubao_current_conversation_id());
     }
     notify_state(SRC_WEB, "idle", "就绪");
-done:
-    free(answer);
-    free(tts_text);
 }
 
 static void run_speak_turn(const char *text)
 {
-    char *tts_text = calloc(VOICE_TTS_TEXT_MAX + 1, 1);
-    if (!tts_text) {
-        notify_error(SRC_WEB, "内存不足");
-        notify_state(SRC_WEB, "idle", "就绪");
-        return;
-    }
-    prepare_tts_text(text, tts_text, VOICE_TTS_TEXT_MAX + 1);
-    if (!tts_text[0]) {
+    tts_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.source = SRC_WEB;
+    st.emit_delta = false;
+    st.any_text = text && text[0];
+    bool ok = st.any_text && stream_append(&st, text) && stream_flush_sentence(&st);
+    if (!st.any_text) {
         notify_error(SRC_WEB, "没有可朗读的文本");
-        notify_state(SRC_WEB, "idle", "就绪");
-    } else {
-        if (run_tts(SRC_WEB, tts_text)) {
-            ESP_LOGI(TAG, "speak turn complete (heap=%u)", (unsigned)esp_get_free_heap_size());
-        }
-        notify_state(SRC_WEB, "idle", "就绪");
+    } else if (ok) {
+        ESP_LOGI(TAG, "speak turn complete: %u sentences, heap=%u", (unsigned)st.sentences_spoken,
+                 (unsigned)esp_get_free_heap_size());
     }
-    free(tts_text);
+    notify_state(SRC_WEB, "idle", "就绪");
 }
 
 static void voice_worker_task(void *arg)

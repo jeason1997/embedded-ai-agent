@@ -384,10 +384,10 @@ async function speakDoubao(text,btn){
 }
 
 /* ESP32 virtual microphone/speaker wired to the existing controls; no DOM/layout changes. */
-let espWs=null,voiceStartSent=false,voiceMode='idle',voiceAwaiting=false,voiceCapture=null,voiceUser='',voiceCid='',espAudioCtx=null,espPlayUntil=0,voiceWatchdog=0
+let espWs=null,voiceStartSent=false,voiceMode='idle',voiceAwaiting=false,voiceCapture=null,voiceUser='',voiceCid='',espAudioCtx=null,espPlayUntil=0,espPcmRate=12000,voiceWatchdog=0
 const espUrl=new URLSearchParams(location.search).get('esp')||'ws://172.16.3.83:8080/ws'
 function espAudio(){const AC=window.AudioContext||window.webkitAudioContext;if(!AC)throw Error('浏览器不支持音频播放');if(!espAudioCtx)espAudioCtx=new AC();if(espAudioCtx.state==='suspended')espAudioCtx.resume().catch(()=>{});return espAudioCtx}
-function playEspPcm(buf){if(!(buf instanceof ArrayBuffer)||!buf.byteLength||buf.byteLength%2)return;const ctx=espAudio(),v=new Int16Array(buf),b=ctx.createBuffer(1,v.length,24000),c=b.getChannelData(0);for(let i=0;i<v.length;i++)c[i]=v[i]/32768;const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);if(espPlayUntil<ctx.currentTime)espPlayUntil=ctx.currentTime+.09;s.start(espPlayUntil);espPlayUntil+=b.duration}
+function playEspPcm(buf){if(!(buf instanceof ArrayBuffer)||!buf.byteLength||buf.byteLength%2)return;const ctx=espAudio(),v=new Int16Array(buf),b=ctx.createBuffer(1,v.length,espPcmRate),c=b.getChannelData(0);for(let i=0;i<v.length;i++)c[i]=v[i]/32768;const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);if(espPlayUntil<ctx.currentTime)espPlayUntil=ctx.currentTime+1;s.start(espPlayUntil);espPlayUntil+=b.duration}
 function connectEsp(){
   if(espWs&&(espWs.readyState===0||espWs.readyState===1))return
   let w;try{w=new WebSocket(espUrl)}catch(e){state('ESP32 连接失败',false,true);return}
@@ -429,16 +429,19 @@ function onEspMessage(data){
   if(ev.type==='state'){
     if(ev.state==='listening'){if(voiceAwaiting){voiceAwaiting=false;beginVoiceCapture()}}
     else if(ev.state==='thinking'){if(voiceMode==='replying')phase('正在思考…')}
-    else if(ev.state==='speaking'){if(voiceMode==='replying')phase('豆包语音播放中…')}
+    else if(ev.state==='speaking'){if(ev.sample_rate)espPcmRate=Number(ev.sample_rate)||12000;if(voiceMode==='replying')phase('豆包语音播放中…')}
     else if(ev.state==='idle'){if(voiceMode!=='idle')finalizeVoice(true)}
   }else if(ev.type==='partial'){if(voiceMode==='recognizing'||voiceMode==='capturing')phase('正在听：'+(ev.text||''))}
   else if(ev.type==='transcript'){
     if(voiceMode==='replying'||voiceMode==='idle')return
     voiceUser=String(ev.text||'');beginTurn(voiceUser);setBusy(true);voiceMode='replying';updateAction();phase('正在思考…')
+  }else if(ev.type==='delta'){
+    if(voiceMode==='replying'&&activeTurn&&ev.text){activeTurn.text+=String(ev.text);updateTurn()}
   }else if(ev.type==='assistant'){
     if(voiceMode==='idle')return
     if(!activeTurn)beginTurn(voiceUser||'')
-    activeTurn.text=String(ev.text||'');activeTurn.error='';updateTurn()
+    if(ev.text)activeTurn.text=String(ev.text)
+    activeTurn.error='';updateTurn()
     if(ev.conversation_id){voiceCid=String(ev.conversation_id);currentId=voiceCid;localStorage.setItem('doubao.lastCid',currentId);$('roomLabel').textContent=voiceUser.slice(0,28)||'新对话'}
   }else if(ev.type==='error'){
     const msg=String(ev.message||'ESP32 语音错误');if(activeTurn&&voiceMode==='replying'){activeTurn.error=(activeTurn.error?activeTurn.error+'\n':'')+msg;updateTurn()}else notice(msg)

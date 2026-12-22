@@ -10,16 +10,17 @@
         ▼  WSS voicegenie: StartTask → StartSession(request_type=3)
   TaskRequest(field 7=16×640=10240 B PCM, seq_id=1,2,3…) → ASRResponse
         │  interim / final transcript
-        ▼  app_doubao_chat_collect()（现有 a_bogus + HTTPS SSE 文字对话）
-  助手回答文本（最多保留 800 B，UTF-8 安全截断）
-        │
-        ▼  WSS voicegenie: StartSession(request_type=5)
-  BidirectionalTTS({"text":"…"}) + EndTTS
+        ▼  app_doubao_chat_stream()（a_bogus + HTTPS SSE 增量回调）
+  每个 delta：立即经 /ws 文本帧发给浏览器显示 + 顺序写入 tts_spool flash 分区
+  （不保留整篇回答 RAM；HTTPS 结束并释放后，固定 181 B 句子缓冲分块读回）
+        │  过滤 Markdown 标记/括号 → 标点或 180 B 上限切句 → 立即合成该句
+        ▼  WSS voicegenie: StartSession(request_type=5) 每句独立会话
+  BidirectionalTTS({"text":"当前这一句…"}) + EndTTS
         │  TTSResponse(field 8=Ogg Opus pages) … TTSEnded
         ▼
-  ogg_opus_decoder.c：流式 Ogg page/lacing 解复用 + libopus 1.3.1 固定点解码
-        │  24 kHz / mono / S16LE，已扣除 OpusHead pre_skip
-        ├─► /ws 二进制帧 + JSON 状态（浏览器虚拟扬声器，当前默认）
+  ogg_opus_decoder.c：逐页 Ogg/Opus + libopus 固定点解码；句子缓冲立刻复用
+        │  单声道 S16LE，当前 12 kHz（speaking.sample_rate 动态告知），扣除 pre_skip
+        ├─► /ws 完整二进制帧（约1.25×实时速率，前端1s初始抖动缓冲）
         └─► MAX98357A I2S 功放（串口 /talk 发起的可选硬件轮次）
 ```
 
@@ -97,7 +98,7 @@
 
 1. **原版界面保留**：`web/static/index.html` 的 HTML/CSS/按钮不变，仅在脚本末尾追加 `ESP32 virtual microphone/speaker` 事件绑定块。`web/server.py` 不加载 Cookie/session、不导入豆包客户端；它提供原版页面、`web/data` 历史展示缓存，以及把原版 API 翻译到 ESP32 WS 的兼容层。
 2. 入口 `http://127.0.0.1:8765/`（localhost 允许浏览器 `getUserMedia`）。文字：原版 `POST /api/chat` → 后端 `proxy_chat` 连 ESP32 `/ws` 发 `{"type":"text","text":...,"conversation_id":...}`；ESP32 调豆包并回 `assistant`（真实 conversation_id）+板端 TTS PCM，后端只把完整回答转成原版 SSE `meta/delta/done` 并把显示问答追加到 `web/data`。原版历史 API `/api/conversations`、`/api/messages/<cid>` 只读本机显示缓存。
-3. 朗读按钮：原版 `POST /api/tts` → `proxy_tts` 发 ESP32 `{"type":"speak","text":...}`；ESP32 `run_speak_turn` 做 TextTTS+Opus 解码，PC 只把返回的 24 kHz PCM 封装成 WAV 返回浏览器播放。
+3. 朗读按钮：原版 `POST /api/tts` → `proxy_tts` 发 ESP32 `{"type":"speak","text":...}`；ESP32 把整段文字按句切分，复用有界流式 TTS（不并发第二路 TLS），PC 用 `speaking.sample_rate`（当前12 kHz）把 PCM 封装 WAV。长回答历史由浏览器累积 `delta` 后写入显示缓存，最终 `assistant` 只带 conversation_id。
 4. **麦克风**：原版空输入框按钮 `#actionBtn` 触发 `startVoice`，按需连 `ws://172.16.3.83:8080/ws`（可加 `?esp=`），发 `{"type":"start","conversation_id":...}`；ESP32 回 `state:listening` 后浏览器官网 `getUserMedia` 打开麦克风，按 480 样本/960 B/30 ms 发 16 kHz S16LE PCM；再点停止刷新尾块并发送 `{"type":"stop"}`。ESP32 完成 ASR → 对话 → TextTTS → libopus 解码，以 JSON `partial/transcript/assistant/thinking/speaking/state` 和 24 kHz PCM 回传，浏览器用 Web Audio 播放。每轮空闲即关闭语音 WS，避免与文字转发争用设备通知 fd。
 5. 语音等待中断线/35 秒无事件 watchdog/手动点停止都会复位并可重连；ESP32 侧断线时 TTS 检测 `s_ws_fd<0` 立即中止，TTS 总超时 45 秒。`{"type":"new"}` 清空设备会话。历史旧数据保留在 `F:\DeepSeek\doubao-web\data`，仓库显示缓存 `web/data` 合并恢复原对话。
 
