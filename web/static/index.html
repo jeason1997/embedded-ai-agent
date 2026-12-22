@@ -383,6 +383,73 @@ async function speakDoubao(text,btn){
   }catch(e){if(currentSpeakBtn===btn)stopDoubaoSpeech();notice('豆包朗读失败：'+e.message)}
 }
 
+/* ESP32 virtual microphone/speaker wired to the existing controls; no DOM/layout changes. */
+let espWs=null,voiceStartSent=false,voiceMode='idle',voiceAwaiting=false,voiceCapture=null,voiceUser='',voiceCid='',espAudioCtx=null,espPlayUntil=0,voiceWatchdog=0
+const espUrl=new URLSearchParams(location.search).get('esp')||'ws://172.16.3.83:8080/ws'
+function espAudio(){const AC=window.AudioContext||window.webkitAudioContext;if(!AC)throw Error('浏览器不支持音频播放');if(!espAudioCtx)espAudioCtx=new AC();if(espAudioCtx.state==='suspended')espAudioCtx.resume().catch(()=>{});return espAudioCtx}
+function playEspPcm(buf){if(!(buf instanceof ArrayBuffer)||!buf.byteLength||buf.byteLength%2)return;const ctx=espAudio(),v=new Int16Array(buf),b=ctx.createBuffer(1,v.length,24000),c=b.getChannelData(0);for(let i=0;i<v.length;i++)c[i]=v[i]/32768;const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);if(espPlayUntil<ctx.currentTime)espPlayUntil=ctx.currentTime+.09;s.start(espPlayUntil);espPlayUntil+=b.duration}
+function connectEsp(){
+  if(espWs&&(espWs.readyState===0||espWs.readyState===1))return
+  let w;try{w=new WebSocket(espUrl)}catch(e){state('ESP32 连接失败',false,true);return}
+  espWs=w;w.binaryType='arraybuffer'
+  w.onopen=()=>{if(espWs!==w)return;state('已连接',true);sendVoiceStart()}
+  w.onmessage=e=>{if(espWs===w)onEspMessage(e.data)}
+  w.onerror=()=>{if(espWs===w)state('ESP32 连接失败',false,true)}
+  w.onclose=()=>{if(espWs!==w)return;espWs=null;state('ESP32 已断开',false,true);if(voiceMode!=='idle'){cleanupVoice(false);if(activeTurn&&!activeTurn.text&&!activeTurn.error){activeTurn.error='ESP32 连接已断开';updateTurn()}finalizeVoice(false)}}
+}
+function cleanupVoice(sendTail){if(!voiceCapture)return;const c=voiceCapture;voiceCapture=null;try{if(sendTail&&c.i>0&&espWs&&espWs.readyState===1)espWs.send(new Uint8Array(c.pending.buffer,0,c.i*2))}catch{}try{c.node.disconnect();c.src.disconnect()}catch{}try{c.stream.getTracks().forEach(t=>t.stop())}catch{}try{c.ctx.close()}catch{}}
+function armVoice(ms){clearTimeout(voiceWatchdog);voiceWatchdog=setTimeout(()=>{if(voiceMode!=='idle')cancelVoice('语音响应超时，已取消，请重试')},ms)}
+function resetVoiceUI(){clearTimeout(voiceWatchdog);voiceWatchdog=0;busy=false;voiceMode='idle';voiceAwaiting=false;voiceStartSent=false;voiceUser='';voiceCid='';$('prompt').disabled=false;phase('');updateAction()}
+function closeVoiceSocket(){const w=espWs;espWs=null;voiceStartSent=false;try{w&&w.close()}catch{}}
+function cancelVoice(msg){cleanupVoice(false);if(activeTurn&&!activeTurn.text&&!activeTurn.error){activeTurn.error=msg||'已取消当前语音';updateTurn()}if(activeTurn)finishTurn();closeVoiceSocket();resetVoiceUI();notice(msg||'已停止本次回复')}
+async function saveVoiceHistory(user,assistant,cid){try{await api('/api/history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conversation_id:cid,user,assistant})});await loadConversations()}catch(e){notice('保存显示记录失败：'+e.message)}}
+function finalizeVoice(save=true){if(voiceMode==='idle')return;cleanupVoice(false);const user=voiceUser,assistant=activeTurn?activeTurn.text:'',cid=voiceCid||currentId;if(activeTurn){if(!activeTurn.text&&!activeTurn.error){activeTurn.error='语音回复未完成';updateTurn()}finishTurn()}closeVoiceSocket();resetVoiceUI();if(save&&user&&assistant&&cid)saveVoiceHistory(user,assistant,cid)}
+function sendVoiceStart(){if(!espWs||espWs.readyState!==1||voiceMode!=='connecting'||voiceAwaiting&&voiceStartSent)return;voiceStartSent=true;armVoice(18000);try{espWs.send(JSON.stringify({type:'start',conversation_id:currentId||''}))}catch(e){cancelVoice('ESP32 发送失败')}}
+async function startVoice(){
+  if(busy)return
+  try{espAudio();stopDoubaoSpeech()}catch(e){notice(e.message);return}
+  busy=true;voiceMode='connecting';voiceAwaiting=true;voiceStartSent=false;voiceUser='';voiceCid='';$('prompt').disabled=true;updateAction();phase('正在连接 ESP32 语音…')
+  if(espWs&&espWs.readyState===1)sendVoiceStart();else connectEsp()
+}
+async function beginVoiceCapture(){
+  try{
+    phase('等待浏览器麦克风权限…');const ctx=new AudioContext({sampleRate:16000});await ctx.resume()
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}})
+    if(voiceMode!=='connecting'||!espWs||espWs.readyState!==1){stream.getTracks().forEach(t=>t.stop());ctx.close();return}
+    const src=ctx.createMediaStreamSource(stream),node=ctx.createScriptProcessor(1024,1,1),c={ctx,stream,src,node,pending:new Int16Array(480),i:0};voiceCapture=c
+    node.onaudioprocess=e=>{if(voiceCapture!==c)return;const d=e.inputBuffer.getChannelData(0);for(let k=0;k<d.length;k++){const v=Math.max(-1,Math.min(1,d[k]));c.pending[c.i++]=v<0?Math.round(v*32768):Math.round(v*32767);if(c.i===480){try{if(espWs&&espWs.readyState===1)espWs.send(new Uint8Array(c.pending.buffer))}catch{}c.pending=new Int16Array(480);c.i=0}}}
+    src.connect(node);node.connect(ctx.destination);voiceMode='capturing';updateAction();phase('正在聆听，再点一次停止并发送');armVoice(45000)
+  }catch(e){voiceAwaiting=false;cleanupVoice(false);resetVoiceUI();notice('无法打开麦克风：'+e.message)}
+}
+function stopVoiceCapture(){if(voiceMode!=='capturing')return;cleanupVoice(true);voiceMode='recognizing';phase('ESP32 正在识别语音…');armVoice(30000);try{if(espWs&&espWs.readyState===1)espWs.send(JSON.stringify({type:'stop'}))}catch(e){cancelVoice('发送停止失败')}}
+function onEspMessage(data){
+  if(voiceMode!=='idle')armVoice(typeof data==='string'?35000:25000)
+  if(typeof data!=='string'){playEspPcm(data);return}
+  let ev;try{ev=JSON.parse(data)}catch{return}
+  if(ev.type==='state'){
+    if(ev.state==='listening'){if(voiceAwaiting){voiceAwaiting=false;beginVoiceCapture()}}
+    else if(ev.state==='thinking'){if(voiceMode==='replying')phase('正在思考…')}
+    else if(ev.state==='speaking'){if(voiceMode==='replying')phase('豆包语音播放中…')}
+    else if(ev.state==='idle'){if(voiceMode!=='idle')finalizeVoice(true)}
+  }else if(ev.type==='partial'){if(voiceMode==='recognizing'||voiceMode==='capturing')phase('正在听：'+(ev.text||''))}
+  else if(ev.type==='transcript'){
+    if(voiceMode==='replying'||voiceMode==='idle')return
+    voiceUser=String(ev.text||'');beginTurn(voiceUser);setBusy(true);voiceMode='replying';updateAction();phase('正在思考…')
+  }else if(ev.type==='assistant'){
+    if(voiceMode==='idle')return
+    if(!activeTurn)beginTurn(voiceUser||'')
+    activeTurn.text=String(ev.text||'');activeTurn.error='';updateTurn()
+    if(ev.conversation_id){voiceCid=String(ev.conversation_id);currentId=voiceCid;localStorage.setItem('doubao.lastCid',currentId);$('roomLabel').textContent=voiceUser.slice(0,28)||'新对话'}
+  }else if(ev.type==='error'){
+    const msg=String(ev.message||'ESP32 语音错误');if(activeTurn&&voiceMode==='replying'){activeTurn.error=(activeTurn.error?activeTurn.error+'\n':'')+msg;updateTurn()}else notice(msg)
+  }
+}
+updateAction=function(){const b=$('actionBtn'),val=$('prompt').value.trim();b.classList.remove('stop-mode');if(busy||voiceMode!=='idle'){b.innerHTML=svg('stop');b.title='停止';b.classList.add('stop-mode')}else if(val){b.innerHTML=svg('up');b.title='发送'}else{b.innerHTML=svg('mic');b.title='语音输入'}}
+actionClick=function(){if(voiceMode==='capturing'){stopVoiceCapture();return}if(busy){stopMessage();return}if($('prompt').value.trim()){sendMessage();return}startVoice()}
+stopMessage=function(){if(voiceMode==='capturing'){stopVoiceCapture();return}if(voiceMode!=='idle'){cancelVoice();return}if(abortCtl)abortCtl.abort()}
+setBusy=function(v){busy=v;$('prompt').disabled=v||voiceMode!=='idle';updateAction()}
+window.addEventListener('beforeunload',()=>{try{espWs&&espWs.close()}catch{}})
+
 let scrollRaf=0
 $('scroll').addEventListener('scroll',()=>{
   const sc=$('scroll');stickBottom=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<120

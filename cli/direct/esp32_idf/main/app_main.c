@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -23,6 +24,8 @@
 #include "cJSON.h"
 #include "a_bogus.h"
 #include "device_config.h"
+#include "voice_engine.h"
+#include "app_bridge.h"
 
 static const char *TAG = "doubao";
 static EventGroupHandle_t s_wifi_events;
@@ -32,8 +35,7 @@ static nvs_handle_t s_nvs;
 static char s_cid[32];
 static char s_line[4096];
 static char s_ip[16];
-static httpd_handle_t s_audio_httpd = NULL;
-static uint8_t s_ws_buf[2048];
+static SemaphoreHandle_t s_chat_mutex = NULL;
 
 static const doubao_params_t s_params = {
     .device_id = DOUBAO_DEVICE_ID,
@@ -45,13 +47,16 @@ static const doubao_params_t s_params = {
     .user_agent = DOUBAO_USER_AGENT,
 };
 
-/* static scratch buffers: keep the main task stack small on ESP32-C3 */
-static char s_escaped[3072];
-static char s_inner[3200];
-static char s_inner_esc[6300];
-static char s_body[7200];
-static char s_path[2048];
-static char s_url[2300];
+/* Chat scratch is allocated only while a text turn is running. Keeping it off
+ * .bss leaves ~24 KiB more heap for the sequential voicegenie TLS sessions. */
+typedef struct {
+    char escaped[3072];
+    char inner[3200];
+    char inner_esc[6300];
+    char body[7200];
+    char path[2048];
+    char url[2300];
+} chat_scratch_t;
 
 /* -------------------------------------------------------------------------- */
 /* WiFi / time / NVS                                                          */
@@ -60,6 +65,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_ip[0] = 0;
+        xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
         printf("[wifi] disconnected, reconnecting...\n");
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -68,60 +75,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         printf("[wifi] got ip " IPSTR "\n", IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Web audio frontend transport: browser mic/speaker <-> ESP32 binary PCM     */
-/* -------------------------------------------------------------------------- */
-static esp_err_t audio_ws_handler(httpd_req_t *req) {
-    if (req->method == HTTP_GET) {
-        /* WebSocket upgrade handshake is handled by esp_http_server. */
-        return ESP_OK;
-    }
-    httpd_ws_frame_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    esp_err_t ret = httpd_ws_recv_frame(req, &pkt, 0);
-    if (ret != ESP_OK) return ret;
-    if (pkt.len > sizeof(s_ws_buf)) return ESP_ERR_INVALID_SIZE;
-    if (pkt.len) {
-        pkt.payload = s_ws_buf;
-        ret = httpd_ws_recv_frame(req, &pkt, pkt.len);
-        if (ret != ESP_OK) return ret;
-    }
-    if (pkt.type == HTTPD_WS_TYPE_BINARY) {
-        /* Stage-1 transport loopback: browser microphone PCM -> ESP32 -> browser
-         * speaker. Doubao ASR/TTS will replace this loopback in the next stage. */
-        httpd_ws_frame_t out;
-        memset(&out, 0, sizeof(out));
-        out.final = true;
-        out.type = HTTPD_WS_TYPE_BINARY;
-        out.payload = s_ws_buf;
-        out.len = pkt.len;
-        return httpd_ws_send_frame(req, &out);
-    }
-    return ESP_OK;
-}
-
-static void audio_web_start(void) {
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.server_port = 8080;
-    cfg.stack_size = 8192;
-    cfg.lru_purge_enable = true;
-    cfg.max_open_sockets = 4;
-    cfg.uri_match_fn = httpd_uri_match_wildcard;
-    if (httpd_start(&s_audio_httpd, &cfg) != ESP_OK) {
-        printf("[audio] failed to start web audio server\n");
-        return;
-    }
-    httpd_uri_t uri;
-    memset(&uri, 0, sizeof(uri));
-    uri.uri = "/ws";
-    uri.method = HTTP_GET;
-    uri.handler = audio_ws_handler;
-    uri.is_websocket = true;
-    uri.handle_ws_control_frames = true;
-    httpd_register_uri_handler(s_audio_httpd, &uri);
-    printf("[audio] web audio bridge ws://%s:8080/ws\n", s_ip[0] ? s_ip : "?");
 }
 
 static void wifi_init_sta(void) {
@@ -143,6 +96,31 @@ static void wifi_init_sta(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
     printf("[wifi] connecting to %s ...\n", WIFI_SSID);
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(30000));
+}
+
+/* The browser virtual-audio UI needs the device reachable at its printed IP.
+ * If the AP disappears or the station gets stuck, retry and finally reboot so
+ * the user never has to power-cycle the board to recover /ws. */
+static void wifi_watchdog_task(void *arg) {
+    (void)arg;
+    int offline_ticks = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        if (s_ip[0]) {
+            offline_ticks = 0;
+            continue;
+        }
+        offline_ticks++;
+        if (offline_ticks == 1 || offline_ticks % 3 == 0) {
+            printf("[wifi] offline for %d s, reconnect attempt...\n", offline_ticks * 10);
+        }
+        esp_wifi_connect();
+        if (offline_ticks >= 6) {
+            printf("[wifi] still offline after 60 s, restarting ESP32\n");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_restart();
+        }
+    }
 }
 
 static void sync_time(void) {
@@ -179,6 +157,25 @@ static void nvs_init_and_load(void) {
 static void save_cid(void) {
     nvs_set_str(s_nvs, "conv_id", s_cid);
     nvs_commit(s_nvs);
+}
+
+const char *app_doubao_current_conversation_id(void) {
+    return s_cid;
+}
+
+void app_doubao_set_conversation_id(const char *cid) {
+    if (!cid) return;
+    size_t n = strlen(cid);
+    if (n >= sizeof(s_cid)) return;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)cid[i];
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') &&
+            !(c >= 'A' && c <= 'Z') && c != '_' && c != '-') return;
+    }
+    if (strcmp(s_cid, cid) != 0) {
+        snprintf(s_cid, sizeof(s_cid), "%s", cid);
+        save_cid();
+    }
 }
 
 static uint64_t now_ms(void) {
@@ -224,26 +221,26 @@ static void gen_uuid(char out[37]) {
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
-static int build_body(const char *text, const char *cid) {
+static int build_body(chat_scratch_t *w, const char *text, const char *cid) {
     bool need_create = (cid == NULL || cid[0] == 0 || strcmp(cid, "0") == 0);
-    if (json_escape(text, s_escaped, sizeof(s_escaped)) < 0) return -1;
-    int n = snprintf(s_inner, sizeof(s_inner), "{\"text\":\"%s\"}", s_escaped);
-    if (n < 0 || (size_t)n >= sizeof(s_inner)) return -1;
-    if (json_escape(s_inner, s_inner_esc, sizeof(s_inner_esc)) < 0) return -1;
+    if (json_escape(text, w->escaped, sizeof(w->escaped)) < 0) return -1;
+    int n = snprintf(w->inner, sizeof(w->inner), "{\"text\":\"%s\"}", w->escaped);
+    if (n < 0 || (size_t)n >= sizeof(w->inner)) return -1;
+    if (json_escape(w->inner, w->inner_esc, sizeof(w->inner_esc)) < 0) return -1;
     char uuid[37], local_id[40];
     gen_uuid(uuid);
     uint32_t r1 = esp_random() % 100000000u;
     uint32_t r2 = esp_random() % 100000000u;
     snprintf(local_id, sizeof(local_id), "local_%08u%08u", (unsigned)r1, (unsigned)r2);
-    n = snprintf(s_body, sizeof(s_body),
+    n = snprintf(w->body, sizeof(w->body),
         "{\"bot_id\":\"7338286299411103781\","
         "\"completion_option\":{\"is_regen\":false,\"with_suggest\":false,\"need_create_conversation\":%s,"
         "\"launch_stage\":1,\"use_auto_cot\":false,\"use_deep_think\":false},"
         "\"conversation_id\":\"%s\",\"local_conversation_id\":\"%s\",\"local_message_id\":\"%s\","
         "\"messages\":[{\"content\":\"%s\",\"content_type\":2001,\"attachments\":[],\"references\":[]}],"
         "\"ext\":{\"fp\":\"%s\"}}",
-        need_create ? "true" : "false", need_create ? "0" : cid, local_id, uuid, s_inner_esc, DOUBAO_FP);
-    if (n < 0 || (size_t)n >= sizeof(s_body)) return -1;
+        need_create ? "true" : "false", need_create ? "0" : cid, local_id, uuid, w->inner_esc, DOUBAO_FP);
+    if (n < 0 || (size_t)n >= sizeof(w->body)) return -1;
     return n;
 }
 
@@ -258,6 +255,10 @@ typedef struct {
     char error_msg[160];
     int answer_chars;
     bool done;
+    char *answer_buf;
+    size_t answer_cap;
+    size_t answer_len;
+    bool answer_truncated;
 } sse_ctx_t;
 
 static sse_ctx_t s_sse;
@@ -328,6 +329,18 @@ static void process_sse_line(const char *line) {
                     printf("%s", text);
                     fflush(stdout);
                     s_sse.answer_chars += (int)strlen(text);
+                    if (s_sse.answer_buf && s_sse.answer_cap > 1 &&
+                        s_sse.answer_len < s_sse.answer_cap - 1) {
+                        size_t room = s_sse.answer_cap - 1 - s_sse.answer_len;
+                        size_t add = strlen(text);
+                        if (add > room) {
+                            add = room;
+                            s_sse.answer_truncated = true;
+                        }
+                        memcpy(s_sse.answer_buf + s_sse.answer_len, text, add);
+                        s_sse.answer_len += add;
+                        s_sse.answer_buf[s_sse.answer_len] = '\0';
+                    }
                 }
             }
             if (content_owned) cJSON_Delete(content);
@@ -361,20 +374,54 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt) {
     return ESP_OK;
 }
 
+/* Remove a UTF-8 code point that was cut at the end of a fixed answer buffer. */
+static void trim_partial_utf8(char *buf, size_t *len) {
+    size_t n = *len;
+    if (n == 0) return;
+    size_t i = n;
+    while (i > 0 && ((unsigned char)buf[i - 1] & 0xC0u) == 0x80u) i--;
+    if (i == 0) {
+        *len = 0;
+        buf[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)buf[i - 1];
+    size_t expected = 1;
+    if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    if (n - (i - 1) < expected) {
+        n = i - 1;
+        buf[n] = '\0';
+        *len = n;
+    }
+}
+
 /* returns true if an answer/error response was received */
-static bool chat_once(const char *text) {
+static bool chat_once_ex(const char *text, char *answer, size_t answer_cap, size_t *answer_len) {
+    if (answer_len) *answer_len = 0;
+    if (answer && answer_cap) answer[0] = '\0';
+    if (s_chat_mutex) xSemaphoreTake(s_chat_mutex, portMAX_DELAY);
     memset(&s_sse, 0, sizeof(s_sse));
-    if (build_body(text, s_cid) < 0) {
+    s_sse.answer_buf = answer;
+    s_sse.answer_cap = answer && answer_cap ? answer_cap : 0;
+    bool ok = false;
+    chat_scratch_t *w = calloc(1, sizeof(*w));
+    if (!w) {
+        printf("[error] no memory for chat scratch\n");
+        goto done;
+    }
+    if (build_body(w, text, s_cid) < 0) {
         printf("[error] 输入内容过长或 JSON 编码失败\n");
-        return false;
+        goto done;
     }
     uint64_t tms = now_ms();
-    int plen = doubao_build_path(&s_params, s_body, tms, s_path, sizeof(s_path));
+    int plen = doubao_build_path(&s_params, w->body, tms, w->path, sizeof(w->path));
     if (plen < 0) {
         printf("[error] URL/a_bogus 生成失败\n");
-        return false;
+        goto done;
     }
-    snprintf(s_url, sizeof(s_url), "https://www.doubao.com%s", s_path);
+    snprintf(w->url, sizeof(w->url), "https://www.doubao.com%s", w->path);
     char trace[160];
     uint32_t r1 = esp_random(), r2 = esp_random(), r3 = esp_random(), r4 = esp_random();
     snprintf(trace, sizeof(trace),
@@ -383,7 +430,7 @@ static bool chat_once(const char *text) {
 
     esp_http_client_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.url = s_url;
+    cfg.url = w->url;
     cfg.method = HTTP_METHOD_POST;
     cfg.timeout_ms = 60000;
     cfg.buffer_size = 8192;
@@ -394,7 +441,7 @@ static bool chat_once(const char *text) {
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         printf("[error] esp_http_client_init failed\n");
-        return false;
+        goto done;
     }
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Accept", "text/event-stream");
@@ -404,7 +451,7 @@ static bool chat_once(const char *text) {
     esp_http_client_set_header(client, "Referer", "https://www.doubao.com/chat/");
     esp_http_client_set_header(client, "User-Agent", DOUBAO_USER_AGENT);
     esp_http_client_set_header(client, "X-Flow-Trace", trace);
-    esp_http_client_set_post_field(client, s_body, (int)strlen(s_body));
+    esp_http_client_set_post_field(client, w->body, (int)strlen(w->body));
 
     printf("[已发送，等待豆包回复...]\n");
     fflush(stdout);
@@ -414,16 +461,16 @@ static bool chat_once(const char *text) {
 
     if (err != ESP_OK) {
         printf("\n[http error] %s (status=%d)\n", esp_err_to_name(err), status);
-        return false;
+        goto done;
     }
     if (status != 200) {
         printf("\n[http status] %d\n", status);
-        return false;
+        goto done;
     }
     printf("\n");
     if (s_sse.error_code != 0) {
         printf("[doubao error] code=%d msg=%s\n", s_sse.error_code, s_sse.error_msg);
-        return false;
+        goto done;
     }
     if (s_sse.conversation_id[0]) {
         copy_str(s_cid, sizeof(s_cid), s_sse.conversation_id);
@@ -431,9 +478,26 @@ static bool chat_once(const char *text) {
     }
     if (s_sse.answer_chars == 0) {
         printf("[warn] 未解析到回答文本 (done=%d)\n", s_sse.done ? 1 : 0);
-        return false;
+        goto done;
     }
-    return true;
+    if (answer_len) *answer_len = s_sse.answer_len;
+    if (answer && answer_cap) trim_partial_utf8(answer, &s_sse.answer_len);
+    if (answer_len) *answer_len = s_sse.answer_len;
+    ok = true;
+done:
+    free(w);
+    s_sse.answer_buf = NULL;
+    s_sse.answer_cap = 0;
+    if (s_chat_mutex) xSemaphoreGive(s_chat_mutex);
+    return ok;
+}
+
+static bool chat_once(const char *text) {
+    return chat_once_ex(text, NULL, 0, NULL);
+}
+
+bool app_doubao_chat_collect(const char *text, char *answer, size_t answer_cap, size_t *out_len) {
+    return chat_once_ex(text, answer, answer_cap, out_len);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -526,14 +590,28 @@ void app_main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stdin, NULL, _IONBF, 0);
     esp_log_level_set("*", ESP_LOG_WARN);
+    esp_log_level_set("voice", ESP_LOG_INFO);
+    esp_log_level_set("voicegenie", ESP_LOG_INFO);
     printf("\n=== Doubao ESP32-C3 native direct chat ===\n");
+    s_chat_mutex = xSemaphoreCreateMutex();
     nvs_init_and_load();
     wifi_init_sta();
-    audio_web_start();
+    xTaskCreate(wifi_watchdog_task, "wifi_wd", 2048, NULL, 3, NULL);
     sync_time();
+    if (voice_engine_init() == ESP_OK) {
+        printf("[audio] voice bridge ready: ws://%s:8080/ws (TTS PCM = 24 kHz mono S16LE)\n",
+               s_ip[0] ? s_ip : "?");
+    } else {
+        printf("[audio] voice engine init failed\n");
+    }
     if (s_cid[0]) printf("Doubao direct ready. conversation_id = %s\n", s_cid);
     else printf("Doubao direct ready. conversation_id = (new)\n");
     printf("输入内容回车发送；/new 开新对话；/id 显示会话 ID。\n");
+    if (voice_engine_i2s_available()) {
+        printf("/talk 开始板载麦克风语音对话（停顿自动结束）；/stop 提前结束采集。\n");
+    } else {
+        printf("板载 I2S 语音未启用；浏览器可打开 /ws 调试页使用麦克风/扬声器。\n");
+    }
     printf("发送后请等待 5~10 秒，不要按停止按钮。\n");
 
     for (;;) {
@@ -548,6 +626,24 @@ void app_main(void) {
         }
         if (strcmp(s_line, "/id") == 0) {
             printf("%s\n", s_cid[0] ? s_cid : "(none)");
+            continue;
+        }
+        if (strcmp(s_line, "/talk") == 0) {
+            esp_err_t err = voice_engine_talk_i2s();
+            if (err == ESP_ERR_NOT_SUPPORTED) {
+                printf("[voice] 板载 I2S 未启用：请在 device_config.h 中设置 AUDIO_I2S_ENABLED 1 并核对接线宏。\n");
+            } else if (err == ESP_ERR_INVALID_STATE) {
+                printf("[voice] 上一轮语音对话仍在进行，请稍候。\n");
+            } else if (err == ESP_OK) {
+                printf("[voice] 开始采集，请说话；停顿后自动识别并播报回答。\n");
+            } else {
+                printf("[voice] 启动失败: %s\n", esp_err_to_name(err));
+            }
+            continue;
+        }
+        if (strcmp(s_line, "/stop") == 0) {
+            voice_engine_stop();
+            printf("[voice] 已请求结束本轮采集。\n");
             continue;
         }
         chat_once(s_line);

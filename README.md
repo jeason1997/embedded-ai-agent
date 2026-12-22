@@ -2,7 +2,7 @@
 
 面向嵌入式设备的 AI 智能体工程：**ESP32 是当前验证平台，不是豆包专用项目**。代码按“核心固件 + 可替换 AI Provider + 可替换音频前端 + 调试前端”组织；当前只接入豆包，后续在同一工程里扩展 DeepSeek、GPT 等 Provider。
 
-> 当前状态（如实）：ESP32 原生固件的豆包文字对话（串口）已验证；Web 调试端的豆包文字、图像、远端 TTS、长会话分页、代码块已实现并验证；ESP32 已加入 Web 音频 WebSocket 通道与 libopus/libogg，但目前 `/ws` 还是 PCM 回环，**ESP32 端的豆包 ASR/TTS 实时核心尚未接入完成**。
+> 当前状态（如实）：**主网页保留原版界面与历史，所有 AI 推理、语音识别和语音解码只由真实 ESP32-C3 执行。** `http://127.0.0.1:8765/` 由 `web/server.py` 提供原版页面、历史展示缓存与兼容协议转发（不加载豆包 Cookie、不连接豆包）。原版文字 API `/api/chat` 由后端转发成 ESP32 `/ws` 的 `{"type":"text"}`，`/api/tts` 转发成 `{"type":"speak"}` 并把 ESP32 回传的 PCM 仅封装为 WAV；原版空输入框的麦克风按钮通过 ESP32 `/ws` 直接传 16 kHz PCM、接收 24 kHz PCM。默认 `AUDIO_I2S_ENABLED 0`；接好 INMP441+MAX98357A 并设为 `1` 后仍支持板载 `/talk`（实物尚未验证）。
 
 ## 目录结构
 
@@ -14,11 +14,11 @@ embedded-ai-agent/
 │     ├─ doubao_signer.py        # 豆包纯算签名（与设备端 a_bogus.c 对照）
 │     ├─ esp32/                  # 早期 MicroPython 原型（保留参考）
 │     └─ esp32_idf/              # 原生 ESP-IDF 固件工程（当前主力）
-├─ web/                          # 浏览器调试前端（PC 访问入口，不是最终产品）
-│  ├─ server.py                  # HTTP/SSE/会话/TTS 调试服务（依赖 cli/direct）
+├─ web/                          # 浏览器展示壳（无任何 AI/会话/TTS 后端）
+│  ├─ server.py                  # 原版页面 + 历史缓存；/api/chat、/api/tts 仅转发到 ESP32，无豆包客户端
 │  └─ static/
-│     ├─ index.html              # 聊天 / 图像 / 代码块 / 历史分页
-│     └─ audio_debug.html        # 浏览器麦克风/扬声器 ↔ ESP32 音频桥调试页
+│     ├─ index.html              # 原版布局/CSS/按钮不变；末尾仅追加 ESP32 语音事件绑定（67 行）
+│     └─ audio_debug.html        # 旧版底层调试页，不再是使用入口
 ├─ docs/                         # 架构、Provider/音频前端规划
 └─ README.md
 ```
@@ -39,37 +39,39 @@ embedded-ai-agent/
 - 固件侧：豆包协议/签名目前集中在 `a_bogus.c`、`app_main.c` 的 Provider 相关代码；后续把它们收口到 `provider_doubao`，通过统一 `ai_provider` 接口对接 ASR/TTS/Chat。
 - 详见 `docs/ARCHITECTURE.md`。
 
-### 3. Web 只是调试入口
-`web/` 用于验证交互、协议和 ESP32 音频通道，不是最终依赖。浏览器前端最终只保留 UI/音频 I/O 能力；生产形态由 ESP32 独立完成。
+### 3. Web 只是显示与输入/输出前端
+网页文字继续调用原有 `/api/chat`（保持原版界面零改动），由本机后端翻译成 ESP32 `/ws` 的 `{"type":"text","text":"...","conversation_id":"..."}`；ESP32 调豆包、返回真实 conversation_id/文本，并在板端 TTS。原版每条回复的朗读按钮 `/api/tts` 转成 `{"type":"speak","text":"..."}`，ESP32 完成 TextTTS+Opus 解码，后端只把 PCM 封装为 WAV 给浏览器播放。麦克风按钮直接连 ESP32 `/ws`：`{"type":"start"}` + 16 kHz PCM + `{"type":"stop"}`；ESP32 做 ASR/对话/TTS/解码。PC 不加载登录 Cookie、不连任何豆包接口。历史来自本机 `web/data` 的显示缓存；旧 `F:\DeepSeek\doubao-web\data` 未被修改。
 
 ## 当前已实现
 
-### Web 调试端
-- 深色聊天界面、文字流式输出、会话历史与长会话分页。
-- 自动图像生成技能（`content_type: 2009`），当前对话内继续生成，多图 2 列网格。
-- 代码块折叠、基础语法着色、流式代码块。
-- 长会话分页：JSONL 按页读取，前端最多保留 60 条消息。
-- 每条 AI 回复下的豆包远端 TTS 播放（读取自己账号会话历史里的 message_id 等字段，经 voicegenie WebSocket 获取 Ogg Opus 音频；仅作调试参考）。
-- `static/audio_debug.html`：浏览器真实麦克风 PCM → ESP32 `/ws` → 浏览器 PCM 输出的回环验证页。
+### Web 展示端（原版界面 + ESP32 后端）
+- 原版深浅色布局、标题、输入框、麦克风/发送按钮、侧栏、历史分页均保留；只增加事件绑定，不添加任何可见提示或控件。
+- `/api/chat` 兼容转发到 ESP32 文本处理：`thinking` → `assistant` → 板端 `speaking` + PCM → `idle`；后端转成原版 SSE `meta/delta/error/done`，完成后才把已显示问答写入本机历史缓存。
+- `/api/tts` 仅作为 ESP32 `speak` 的 WAV 封装代理；PC 无 TTS/ASR/LLM 代码、无账号依赖。原版历史 `/api/conversations`、`/api/messages/<cid>` 读取 `web/data` JSONL。
+- 麦克风按钮按需连接 ESP32（空闲即关闭，避免与文字转发争用通知 fd）；语音由 ESP32 发送 `state/partial/transcript/assistant/error` 与 24 kHz PCM。35 秒无事件 watchdog 自动取消恢复；ESP32 掉 WiFi 自动重连，60 秒仍离线自动重启。
 
 ### ESP32 原生固件（`cli/direct/esp32_idf`）
 - ESP-IDF v5.3.5，ESP32-C3，4 MB Flash，无 PSRAM。
 - WiFi 连接、SNTP 校时、串口实时中文交互（UTF-8、回显、退格、代码块等）。
 - 豆包直连：纯 C `a_bogus`（与 Python 实现逐字节比对）、HTTP SSE 文字对话、图像技能。
-- `esp_http_server` WebSocket 音频入口：`ws://<esp-ip>:8080/ws`，当前是二进制 PCM 回环（480 样本/960 字节/30 ms，16 kHz 单声道）。
-- `libopus 1.3.1`、`libogg 1.3.5` 已作为固件组件接入并编译通过。
+- voicegenie 实时语音（`voicegenie*.c`）：`StartTask → StartSession(request_type=3) → TaskRequest(PCM)` 流式 ASR，`request_type=5` 的纯文本 `BidirectionalTTS/EndTTS`，自动处理心跳、TaskRequest 序号与错误事件。真实 C3 上每 16 个 20 ms 帧合并为一个 10,240 B `TaskRequest`（实测服务端接受 2,560–10,240 B 批量，避免小 TLS 记录吞吐不足）；TTS 接收缓冲按单帧长度动态扩容（实测短句在单个 `TTSResponse` 中返回约 8.4 KiB Ogg）。
+- 板端 Ogg/Opus 解码（`ogg_opus_decoder.c`）：逐页流式解析 Ogg/lacing/续包（只保留当前单页，不缓存整段合成音频）、处理 `OpusHead` 预跳过，调用固定点 `libopus 1.3.1` 解码为 24 kHz 单声道 PCM；为省 C3 内存，不复用 libogg 庞大的解复用状态。
+- 语音引擎（`voice_engine.c`）：一次只占用一条 TLS/WebSocket/HTTP 通道；WebSocket `text` 由 ESP32 调豆包对话+TTS，`speak` 由 ESP32 只做 TextTTS+Opus 解码，`start/PCM/stop` 做 ASR→对话→TTS；文本/语音/朗读共享同一串行 worker 与 conversation_id。`index.html` 通过 `EMBED_TXTFILES` 嵌入固件并由 `esp_http_server` 在 `/` 提供（仅作静态页；文字/语音请用 8765 后端或 WS 客户端）。
+- `esp_http_server` WebSocket 音频入口：`ws://<esp-ip>:8080/ws`。上行：`{"type":"start"}` 建链握手 + 16 kHz 单声道 S16LE 麦克风 PCM（调试页按 30 ms/480 样本/960 B 分块，停止时刷出尾块）；下行：豆包回答在板端解码后的 24 kHz 单声道 S16LE PCM，同时发送 JSON 状态/识别文本。`sdkconfig.defaults` 把 lwIP TCP 收发窗口从默认 5760 B 调到 32 KiB，解决浏览器实时流在 C3 上因小窗口/延迟 ACK 造成的入站吞吐不足。
+- 板载 I2S 前端：INMP441（32-bit 左slot、16 kHz）采集，能量门限 + 尾音静音自动断句，MAX98357A（16-bit 立体声帧、24 kHz）播放；引脚和门限全部在 `device_config.h` 配置，默认示例引脚见 [docs/VOICE.md](docs/VOICE.md)。
+- 串口命令：`/talk` 开始一轮板载语音对话，`/stop` 提前结束采集；原有文字输入、`/new`、`/id` 保留。
+- 构建使用自定义 3 MiB factory 分区（`partitions.csv`）；**默认 `AUDIO_I2S_ENABLED 0`，即浏览器 `/ws` 作为虚拟麦克风/扬声器，无需接 I2S 硬件**。以后接上 INMP441/MAX98357A，把该宏改为 `1` 即可同时保留 Web 前端并启用板载 `/talk`。实测 C3 上 Web 单轮最低剩余堆约 37–55 KiB（解码器/Ogg 接收同时存在时）；每轮结束全部回收，连续短句与两遍长句多轮无泄漏。
 
-### 待完成（明确未完成）
-1. ESP32 端豆包 voicegenie ASR WebSocket 客户端（实时 PCM 上行、结果解析）。
-2. 识别文字 → 现有豆包对话 → 回答文字。
-3. ESP32 端 voicegenie TTS WebSocket 客户端（Ogg Opus 分片）。
-4. ESP32 板端 Ogg 解复用 + `opus_decode`，PCM 实时回传 `/ws` 给浏览器。
-5. I2S 音频前端（麦克风采集 + 功放输出）替换 Web 回环。
-6. DeepSeek / GPT 等 Provider 的统一接口与实现。
+### 待完成 / 后续
+1. 当前设备未接 I2S，已用 Web 虚拟前端实测；以后按 [docs/VOICE.md](docs/VOICE.md) 接线后再回归板载 I2S 录音/播放，并按实际麦克风灵敏度调 `I2S_MIC_SPEECH_THRESHOLD`、`I2S_SPEAKER_VOLUME`。
+2. 离线唤醒词、回声消除与全双工打断（当前 `/talk` 与 Web 前端均为按轮次、半双工）。
+3. DeepSeek / GPT 等 Provider 的统一接口与实现。
+4. 非官方 voicegenie 协议随豆包改版可能失效，长期稳定运行建议切官方 API。
 
-已抓包确认的协议（供后续固件实现）：
-- ASR：`wss://frontier-audio-web-ws.doubao.com/api/v2/sami/voicegenie`，`StartSession(request_type=3)`，`TaskRequest` 携带 640 字节 PCM（16 kHz/20 ms）帧，返回 `ASRResponse`。
-- TTS：同一 voicegenie WebSocket，`StartSession/StartTTS`，`TTSResponse` 返回 Ogg Opus（`OggS`）分片，`TTSEnded` 结束。
+已实现并验证的协议：
+- ASR：`wss://frontier-audio-web-ws.doubao.com/api/v2/sami/voicegenie`，`StartTask` → `TaskStarted`，`StartSession(request_type=3)` → `SessionStarted`；`TaskRequest`（protobuf field 7，640 字节 PCM = 16 kHz/20 ms，`seq_id` 从 1 递增），`ASRResponse.results[0]` 取 `text` 与 `is_interim`，`EndASR → ASREnded`，最后 `FinishSession`。
+- TTS：同一 WebSocket，`StartSession(request_type=5)`（`ogg_opus`/24 kHz/32 kbps），发送 `BidirectionalTTS({"text":"..."})` + `EndTTS`；`TTSResponse` 的 field 8 为 Ogg Opus 字节流（每页约 1 个 Opus 包），`TTSEnded` 结束。
+- 实时探针实测：ASR 对 PCM 样本返回“你好，这是一次语音合成测试。”；同一文本的 TextTTS 返回 13,740 字节 Ogg/Opus，主机固定点 libopus 解码为 63,684 个 24 kHz 样本。
 
 ## 快速使用
 
@@ -77,13 +79,12 @@ embedded-ai-agent/
 
 ```powershell
 cd F:\DeepSeek\embedded-ai-agent\web
-pip install -r requirements.txt
-python -X utf8 server.py --session <你的 har_session.json>
+python -X utf8 server.py --no-browser
 ```
 
-默认 `http://127.0.0.1:8765/`。会话文件由 `cli/doubao_cli.py export-session` 在本地导出，**不进入仓库**。
+默认 `http://127.0.0.1:8765/`。它只是静态展示壳，**不需要也不接受 har_session.json**；豆包凭据只保留在 ESP32 的本地 `device_config.h` 固件中。
 
-音频桥调试页：`http://127.0.0.1:8765/static/audio_debug.html`，默认连接 `ws://172.16.3.83:8080/ws`（按固件串口打印的 IP 修改）。
+浏览器打开 `http://127.0.0.1:8765/` 后，页面只连 `ws://172.16.3.83:8080/ws`；设备 IP 不同时打开 `http://127.0.0.1:8765/?esp=ws://<esp-ip>:8080/ws`。也可直接打开 ESP32 自带的 `http://<esp-ip>:8080/`（文字可用；麦克风需要浏览器安全上下文，因此推荐 localhost 的展示壳或 HTTPS 反代）。
 
 ### ESP32 固件
 
@@ -91,12 +92,19 @@ python -X utf8 server.py --session <你的 har_session.json>
 cd F:\DeepSeek\embedded-ai-agent\cli\direct\esp32_idf
 copy main\device_config.example.h main\device_config.h
 # 在本地 device_config.h 填入 WiFi、Cookie、设备参数；该文件被 .gitignore 排除，绝不提交
+# 默认 AUDIO_I2S_ENABLED 0：浏览器充当虚拟麦克风/扬声器；接好 I2S 硬件后再改为 1 并核对引脚
+del sdkconfig -ErrorAction SilentlyContinue   # 从旧版升级时让新的分区表/WS 缓冲配置生效
 idf.py set-target esp32c3
 idf.py build
 idf.py -p COM4 flash monitor
 ```
 
-`components/opus`、`components/ogg` 会在构建时从随仓库携带的 tar 包解压。`sdkconfig` 与 `build/` 是本地生成产物，不提交。
+构建时 `components/opus` 会从随仓库携带的 tar 包解压（`components/ogg` 仍随仓库保留，语音解码路径已改用轻量 Ogg 页解析器以节省 C3 内存）。`sdkconfig` 与 `build/` 是本地生成产物，不提交。新分区表把 factory app 扩到 3 MiB；若曾烧录旧固件，直接 `idf.py -p COM4 flash` 会同时写新分区表。
+
+启动后：
+- 浏览器文字和语音（当前默认，无需接 I2S）：打开 `http://127.0.0.1:8765/`，输入文字后发送，或点底部麦克风按钮→说话→再点红色按钮停止发送。浏览器只当显示、输入和虚拟麦克风/扬声器；文字对话、ASR、TextTTS 和 Opus 解码全部由 ESP32 完成，电脑服务器不参与。
+- 板载语音（接好 INMP441+MAX98357A 并把 `AUDIO_I2S_ENABLED` 设为 `1` 重新编译后）：串口输入 `/talk`，对麦克风说话，停顿约 0.9 秒后自动结束采集；也可 `/stop` 提前结束。识别→对话→TTS 解码→功放播放全在 ESP32 上完成。把 `AUDIO_I2S_AUTO_LISTEN` 设为 `1` 可每轮播报结束后自动再次监听。
+- 接线、音频格式、内存与测试边界见 [docs/VOICE.md](docs/VOICE.md)。
 
 ## 安全约定
 
