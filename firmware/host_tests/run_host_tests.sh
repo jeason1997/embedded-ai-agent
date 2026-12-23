@@ -40,6 +40,7 @@ else
 fi
 run_test test_compatible_wire -I "$COMPAT" \
     "$COMPAT/tests/test_compatible_wire.c" "$COMPAT/compatible_wire.c" "${JSON[@]}"
+run_test test_tool_wire -I "$ROOT/main/platform" "$HERE/test_tool_wire.c" "${JSON[@]}"
 run_test test_history_wire -I "$ROOT/main/frontends" -I "$ROOT/main/platform" \
     "$HERE/test_history_wire.c" "$ROOT/main/frontends/history_wire.c" \
     "$CORE/history.c" "$CORE/agent.c" "$CORE/sentences.c" "${JSON[@]}"

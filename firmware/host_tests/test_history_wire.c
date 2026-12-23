@@ -220,6 +220,13 @@ int main(void)
     rooms();
     turns();
     page_sizes();
+    reset();
+    save("doubao", "broken", "{}\n好\xc0 ok\xe4", "\xed\xa0\x80\xf4\x90\x80\x80🙂");
+    assert(!request("list", NULL, NULL, 0, true));
+    assert(!strcmp(str(frame(0, "room"), "title"), "好? ok?"));
+    assert(!request("read", "doubao", "broken", 0, true));
+    assert(!strcmp(str(frame(1, "user"), "text"), "{}\n好? ok?"));
+    assert(!strcmp(str(frame(2, "assistant"), "text"), "???????🙂"));
     cJSON_Delete(frames);
     puts("Flash history wire: room and message cursors, Unicode, page limits and deletion passed");
     return 0;

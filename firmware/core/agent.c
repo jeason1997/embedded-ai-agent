@@ -305,7 +305,10 @@ static bool run(turn_t *t, const agent_request_t *r, char *id)
         ok = false;
     }
     char received[AGENT_ID_SIZE] = "";
-    if (ok) ok = t->agent->chat->chat(&p, received, delta, t);
+    if (ok && t->agent->exchange)
+        ok = t->agent->exchange(t->agent->chat, &p, received, delta, interrupted, t);
+    else if (ok)
+        ok = t->agent->chat->chat(&p, received, delta, t);
     free(utterance);
     ok = ok && atomic_load(&t->bytes) && agent_valid_id(received);
     if (ok) {

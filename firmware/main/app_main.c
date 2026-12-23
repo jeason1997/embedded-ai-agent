@@ -6,6 +6,9 @@
 #include "device.h"
 #include "frontends.h"
 #include "runtime.h"
+#ifdef AGENT_LUA
+#include "scripts.h"
+#endif
 
 /* CMake binds adapters here. Other modules only depend on their interfaces. */
 extern const agent_chat_t AGENT_CHAT_IMPL;
@@ -15,6 +18,9 @@ extern const agent_speech_t AGENT_SPEECH_IMPL;
 
 static const agent_t agent = {
     .chat = &AGENT_CHAT_IMPL,
+#ifdef AGENT_LUA
+    .exchange = script_exchange,
+#endif
 #ifdef AGENT_SPEECH_IMPL
     .speech = &AGENT_SPEECH_IMPL,
     .spool = &device_spool,

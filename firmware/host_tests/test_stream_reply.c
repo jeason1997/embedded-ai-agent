@@ -74,6 +74,7 @@ static const agent_speech_ref_t *current_reply(void)
 static bool chat(const agent_prompt_t *prompt, char *id, agent_delta_fn emit, void *ctx)
 {
     assert(!strcmp(prompt->text, "question"));
+    assert(!strcmp(prompt->conversation_id, "room"));
     assert(emit(NULL, ctx) && turn.attempts == 1);
     if (turn.mode != BUSY) rendezvous(); /* prewarm, before any text */
     assert(emit("first", ctx));
@@ -207,7 +208,7 @@ int main(void)
     const agent_executor_t executor = {.start = start, .join = join};
     const agent_t agent = {.chat = &provider, .speech = &speech, .executor = &executor};
     const agent_frontend_t frontend = {.event = event, .play_ogg_opus = play, .interrupted = interrupted};
-    const agent_request_t request = {.action = AGENT_TEXT, .tts = true, .prompt = {.text = "question"}};
+    const agent_request_t request = {.action = AGENT_TEXT, .tts = true, .prompt = {.text = "question", .conversation_id = "room"}};
     alarm(15); /* a regression must fail rather than leave a blocked runner */
     assert(!pthread_barrier_init(&gate, NULL, 2));
     for (enum scenario mode = LIVE; mode <= BUSY; ++mode) {

@@ -40,15 +40,43 @@ static bool matches(const history_record_t *r, const char *provider, const char 
     return !strcmp(r->conversation_id, cid) && !strcmp(r->provider, provider);
 }
 
+/* WebSocket text frames must be valid UTF-8. Repair only the outgoing
+ * copy, keeping offsets byte-for-byte aligned with the original record. */
+static size_t history_utf8(char *buf, size_t len, bool more)
+{
+    unsigned char *b = (unsigned char *)buf;
+    size_t i = 0;
+    while (i < len) {
+        unsigned c = b[i];
+        if (c && c < 0x80) {
+            ++i;
+            continue;
+        }
+        unsigned width = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (width > len - i && more) break;
+        bool valid = width && width <= len - i;
+        for (unsigned j = 1; valid && j < width; ++j)
+            valid = (b[i + j] & 0xc0) == 0x80;
+        if (valid) {
+            unsigned second = b[i + 1];
+            valid = !(c == 0xe0 && second < 0xa0) && !(c == 0xed && second >= 0xa0) &&
+                    !(c == 0xf0 && second < 0x90) && !(c == 0xf4 && second >= 0x90);
+        }
+        if (valid) i += width;
+        else b[i++] = '?';
+    }
+    buf[i] = 0;
+    return i;
+}
+
 static bool text(page_t *page, const history_record_t *r, const char *kind, size_t offset, size_t len)
 {
     char buf[CHUNK + 1];
     while (len) {
         size_t n = len > CHUNK ? CHUNK : len;
         if (!transcript_read(r, offset, buf, n)) return false;
-        n = utf8_complete_prefix(buf, n);
+        n = history_utf8(buf, n, n < len);
         if (!n) return false;
-        buf[n] = 0;
         cJSON *obj = part(page, kind);
         if (!obj || !cJSON_AddStringToObject(obj, "text", buf)) {
             cJSON_Delete(obj);
@@ -135,7 +163,7 @@ static bool list_rooms(page_t *page, uint32_t before, room_t *rooms)
         char buf[CHUNK + 1];
         size_t n = r.user_len < CHUNK ? r.user_len : CHUNK;
         if (!transcript_read(&r, 0, buf, n)) return false;
-        buf[utf8_complete_prefix(buf, n)] = 0;
+        history_utf8(buf, n, n < r.user_len);
         char *title = strchr(buf, '\n');
         if (!title) return false;
         ++title;

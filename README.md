@@ -95,3 +95,7 @@ bash firmware/host_tests/build_matrix.sh
 ```
 
 主机 C 测试依赖 GCC、pkg-config、libopus-dev 及 cJSON（可用 ESP-IDF 自带版本）。交叉编译需先激活 ESP-IDF。上述测试不向云端发请求。真机验收步骤、接口、目录和扩展方法见 [架构说明](docs/ARCHITECTURE.md)。
+
+## 可选 Lua 自动化
+
+使用 AGENT_LUA=ON 开启设备端驱动、AI 生成和后台任务。见[语音控制、安装、回滚与真机验证](docs/SCRIPT_RUNTIME.md)。

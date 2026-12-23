@@ -1,4 +1,7 @@
 #include "compatible_wire.h"
+#ifdef AGENT_LUA
+#include "scripts.h"
+#endif
 
 #include <string.h>
 #include "cJSON.h"
@@ -49,6 +52,11 @@ char *compatible_request(const agent_prompt_t *prompt, const compatible_history_
 
     cJSON *messages = cJSON_AddArrayToObject(root, "messages");
     if (!messages) goto cleanup;
+#ifdef AGENT_LUA
+    // Stateless Chat Completions providers require their system role
+    // in the request. No separate classification round trip.
+    if (!add_message(messages, "system", script_identity(), NULL)) goto cleanup;
+#endif
     if (history->id[0] && !strcmp(history->id, prompt->conversation_id)) {
         for (size_t i = 0; i < history->count; i++) {
             const compatible_turn_t *turn = &history->turns[i];

@@ -15,6 +15,9 @@
 #include "esp_partition.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#ifdef AGENT_LUA
+#include "scripts.h"
+#endif
 
 static EventGroupHandle_t s_wifi_events;
 #define WIFI_CONNECTED_BIT BIT0
@@ -79,11 +82,13 @@ static void wifi_watchdog_task(void *arg) {
             printf("[wifi] offline for %d s, reconnect attempt...\n", offline_ticks * 10);
         }
         esp_wifi_connect();
+#ifndef AGENT_LUA
         if (offline_ticks >= 6) {
             printf("[wifi] still offline after 60 s, restarting ESP32\n");
             vTaskDelay(pdMS_TO_TICKS(100));
             esp_restart();
         }
+#endif
     }
 }
 
@@ -108,10 +113,12 @@ static void sync_time(void) {
 void device_start(const agent_chat_t *chat, char id[AGENT_ID_SIZE])
 {
     esp_err_t err = nvs_flash_init();
+#ifndef AGENT_LUA
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         err = nvs_flash_init();
     }
+#endif
     ESP_ERROR_CHECK(err);
     snprintf(id, AGENT_ID_SIZE, "%s", chat->default_id ? chat->default_id : "");
     if (chat->persistent) {
@@ -122,6 +129,9 @@ void device_start(const agent_chat_t *chat, char id[AGENT_ID_SIZE])
             strcpy(id, saved);
         }
     }
+#ifdef AGENT_LUA
+    scripts_start();
+#endif
     wifi_init_sta();
     esp_wifi_set_ps(WIFI_PS_NONE);
     ESP_ERROR_CHECK(xTaskCreate(wifi_watchdog_task, "wifi_wd", 2048, NULL, 3, NULL)

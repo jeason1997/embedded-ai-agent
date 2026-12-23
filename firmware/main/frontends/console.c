@@ -1,5 +1,8 @@
 #include "frontends.h"
 #include "runtime.h"
+#ifdef AGENT_LUA
+#include "scripts.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -127,6 +130,14 @@ void console_run(void)
         int n = read_line(s_line, sizeof(s_line));
         while (n > 0 && (s_line[n - 1] == ' ' || s_line[n - 1] == '\t')) s_line[--n] = 0;
         if (!n) continue;
+#ifdef AGENT_LUA
+        if (!strncmp(s_line, "/lua ", 5)) {
+            char reply[256];
+            script_command(s_line + 5, reply, sizeof(reply));
+            printf("[lua] %s\n", reply);
+            continue;
+        }
+#endif
         if (strcmp(s_line, "/new") == 0) {
             puts(runtime_reset() ? "已开始新会话" : "设备忙");
         } else if (strcmp(s_line, "/id") == 0) {

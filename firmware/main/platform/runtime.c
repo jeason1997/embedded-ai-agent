@@ -2,6 +2,7 @@
 #include "device.h"
 #include "transcript.h"
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -38,7 +39,11 @@ static void speech_worker(void *arg)
 
 static bool start_speech(void (*run)(void *), void *ctx)
 {
-    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < 86016) return false;
+    size_t available = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+#ifdef AGENT_LUA
+    printf("[tts] parallel candidate free=%u\n",(unsigned)available);
+#endif
+    if (available < 86016) return false;
     if (!speech_job.done) speech_job.done = xSemaphoreCreateBinary();
     if (!speech_job.done) return false;
     speech_job.run = run;

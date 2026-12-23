@@ -101,6 +101,9 @@ typedef struct {
     const agent_chat_t *chat;
     const agent_speech_t *speech; /* optional */
     const agent_spool_t *spool;
+    /* Optional multi-step exchange. Only final answer deltas reach emit. */
+    bool (*exchange)(const agent_chat_t *, const agent_prompt_t *, char *,
+                     agent_delta_fn emit, bool (*cancelled)(void *), void *);
     const agent_executor_t *executor;
 } agent_t;
 

@@ -313,6 +313,9 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt) {
         esp_http_client_delete_header(evt->client, "Cookie");
         free(*body);
         *body = NULL;
+        // The request buffers may have kept the first prewarm below
+        // the heap threshold. Retry once, before answer text arrives.
+        s_sse.delta_cb(NULL, s_sse.delta_ctx);
     }
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
         sse_feed((const char *)evt->data, evt->data_len);
