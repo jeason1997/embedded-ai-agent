@@ -405,9 +405,9 @@ esp_err_t vg_poll(voicegenie_client_t *client, int timeout_ms, vg_wire_message_t
     }
 }
 
-esp_err_t vg_start_session(voicegenie_client_t *client, const char *session_json, int timeout_ms)
+esp_err_t vg_start_task(voicegenie_client_t *client, int timeout_ms)
 {
-    if (!client || !session_json) {
+    if (!client) {
         return ESP_ERR_INVALID_ARG;
     }
     client->task_id[0] = '\0';
@@ -443,11 +443,18 @@ esp_err_t vg_start_session(voicegenie_client_t *client, const char *session_json
         return ESP_ERR_TIMEOUT;
     }
 
-    err = vg_send_event(client, "StartSession", session_json);
+    return ESP_OK;
+}
+
+esp_err_t vg_start_session(voicegenie_client_t *client, const char *session_json, int timeout_ms)
+{
+    if (!client || !client->task_id[0] || !session_json) return ESP_ERR_INVALID_ARG;
+    vg_wire_message_t msg;
+    esp_err_t err = vg_send_event(client, "StartSession", session_json);
     if (err != ESP_OK) {
         return err;
     }
-    deadline = now_ms() + timeout_ms;
+    int64_t deadline = now_ms() + timeout_ms;
     while (now_ms() < deadline) {
         err = vg_poll(client, 500, &msg);
         if (err == ESP_ERR_TIMEOUT) {

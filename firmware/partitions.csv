@@ -1,6 +1,7 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
-# 3 MiB factory app leaves room for voicegenie, TLS and the Ogg/Opus decoder.
+# Keep NVS, factory start and the speech spool at their original offsets.
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x300000,
+factory,  app,  factory, 0x10000,  0x200000,
+chat_history, data, 0x41, 0x210000, 0x100000,
 tts_spool, data, 0x40,    0x310000, 0xF0000,

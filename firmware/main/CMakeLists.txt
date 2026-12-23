@@ -1,10 +1,9 @@
 # The dependency scan runs before project options are available in ESP-IDF.
 # Pick implementations when configuring the component, after that scan.
-set(sources app_main.c ../core/agent.c ../core/sentences.c
-    platform/device.c platform/runtime.c frontends/console.c frontends/i2s.c)
+set(sources app_main.c ../core/agent.c ../core/sentences.c ../core/history.c
+    platform/device.c platform/runtime.c platform/transcript.c frontends/console.c frontends/i2s.c)
 set(includes "." "../core" "platform" "frontends")
 set(defs "")
-set(assets "")
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/boards/${IDF_TARGET}.h")
         message(FATAL_ERROR "No board profile for ${IDF_TARGET}. Use -D IDF_TARGET=esp32c3 or -D IDF_TARGET=esp32s3, or add main/boards/${IDF_TARGET}.h")
@@ -53,17 +52,15 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     endif()
     if(AGENT_WEB)
         list(APPEND defs AGENT_WEB=1)
-        list(APPEND sources frontends/web.c)
-        list(APPEND assets "../../web/static/index.html")
+        list(APPEND sources frontends/web.c frontends/history_wire.c)
     endif()
     message(STATUS "Embedded AI Agent: ${IDF_TARGET}, chat=${AGENT_CHAT}, speech=${AGENT_SPEECH}, web=${AGENT_WEB}, i2s=${i2s}")
 endif()
 
 idf_component_register(SRCS ${sources} INCLUDE_DIRS ${includes}
     PRIV_REQUIRES esp_wifi esp_netif esp_event esp_http_client esp_http_server nvs_flash
-        esp_system mbedtls json esp_driver_i2s esp_partition esp_hw_support tcp_transport esp-tls esp_timer
-    EMBED_TXTFILES ${assets})
-target_compile_definitions(${COMPONENT_LIB} PRIVATE ${defs})
+        esp_system mbedtls json esp_driver_i2s esp_partition esp_hw_support tcp_transport esp-tls esp_timer)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE ${defs} AGENT_OUTPUT_HZ=${AGENT_AUDIO_RATE})
 if(AGENT_SPEECH STREQUAL "doubao")
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::opus)
 endif()

@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "reply_context.h"
 #include "device_config.h"
 #include "voicegenie.h"
 #include "ogg_opus_decoder.h"
@@ -291,6 +292,70 @@ static bool poll_asr_nonblocking(voicegenie_client_t *client, asr_result_t *res)
 }
 
 
+/* Mirror the routing fields of the web client's chat TTS for a live reply.
+ * Omit absent fields. Non-live replays keep their original request. */
+static bool add_live_context(char *buf, int cap, const doubao_reply_context_t *c)
+{
+    cJSON *root = cJSON_Parse(buf);
+    cJSON *chat = cJSON_GetObjectItemCaseSensitive(root, "chat");
+    cJSON *nested = cJSON_GetObjectItemCaseSensitive(chat, "extra");
+    cJSON *tts = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "tts"), "extra");
+    cJSON *extra = cJSON_GetObjectItemCaseSensitive(root, "extra");
+    cJSON *encoded = cJSON_GetObjectItemCaseSensitive(extra, "extra");
+    cJSON *inner = cJSON_IsString(encoded) ? cJSON_Parse(encoded->valuestring) : NULL;
+    struct field { const char *key, *value; cJSON *targets[5]; } fields[] = {
+        {"query_local_message_id", c->query_local_id, {chat, nested, tts, extra, inner}},
+        {"local_message_id", c->local_id, {chat}},
+        {"section_id", c->section, {chat, extra, inner}},
+        {"reply_unique_key", c->unique_key, {chat, nested, extra, inner}},
+        {"chat_next", c->chat_next, {chat, nested, tts, extra, inner}},
+    };
+    bool ok = root && inner && chat && nested && tts && extra;
+    for (size_t i = 0; ok && i < sizeof(fields)/sizeof(fields[0]); i++) {
+        if (!*fields[i].value) continue;
+        for (int j = 0; ok && j < 5 && fields[i].targets[j]; j++)
+            ok = cJSON_AddStringToObject(fields[i].targets[j], fields[i].key, fields[i].value) != NULL;
+    }
+    char *metadata = ok ? cJSON_PrintUnformatted(inner) : NULL;
+    ok = metadata && cJSON_SetValuestring(encoded, metadata) &&
+         cJSON_PrintPreallocated(root, buf, cap, false);
+    cJSON_free(metadata);
+    cJSON_Delete(inner);
+    cJSON_Delete(root);
+    printf("[tts] live routing local=%d section=%d key=%d next=%d\n",
+           !!*c->local_id, !!*c->section, !!*c->unique_key, !!*c->chat_next);
+    return ok;
+}
+
+/* ChatTTS locates the provider's original reply. Do not put any answer
+ * text into the session, even when a previous attempt failed. Keep the
+ * counterintuitive disable_markdown_filter=true used by the web client's
+ * MESSAGE_VOICE_BUTTON -> CHAT_TTS -> StartTTS request. */
+static int build_reply_json(char *buf, size_t cap, const agent_speech_ref_t *ref)
+{
+    char uid[32];
+    if (!get_uid(uid, sizeof(uid))) return -1;
+    int n = snprintf(buf, cap,
+        "{\"business\":1,\"conversation_id\":\"%s\",\"request_type\":4,"
+        "\"enable_text_reading\":true,\"interrupt_type\":0,\"query_mode\":2,"
+        "\"chat\":{\"bot_id\":\"%s\",\"conversation_id\":\"%s\",\"question_id\":\"%s\","
+        "\"message_id\":\"%s\",\"uid\":\"%s\",\"new_conversation\":false,"
+        "\"enable_toast_reading\":\"true\",\"extra\":{}},"
+        "\"tts\":{\"speaker\":\"%s\",\"audio_config\":{\"bit_rate\":32000,"
+        "\"format\":\"ogg_opus\",\"sample_rate\":24000},"
+        "\"extra\":{\"post_process\":{\"pitch\":0,\"speech_rate\":1}}},"
+        "\"extra\":{\"enable_toast_reading\":\"true\",\"uid\":\"%s\","
+        "\"enable_text_simple_report\":true,\"enable_section_report\":true,"
+        "\"enable_card_simple_report\":true,\"enable_image_asr_ctx\":true,"
+        "\"disable_markdown_filter\":true,\"enable_asr_audio_context\":false,"
+        "\"is_server_error_retry\":false,"
+        "\"extra\":\"{\\\"post_process\\\":{\\\"pitch\\\":0,\\\"speech_rate\\\":1},"
+        "\\\"music_ext_for_tts\\\":\\\"\\\",\\\"network_level\\\":8}\"}}",
+        ref->conversation_id, DOUBAO_BOT_ID, ref->conversation_id, ref->question_id,
+        ref->message_id, uid, DOUBAO_TTS_SPEAKER, uid);
+    return n < 0 || (size_t)n >= cap ? -1 : n;
+}
+
 /* Cached synthesis waits for EndTTS to look up the complete text. Turn it
  * off in both sets of parameters so audio can arrive during generation. */
 static int build_text_tts_session_json(char *buf, size_t cap)
@@ -309,7 +374,7 @@ static int build_text_tts_session_json(char *buf, size_t cap)
         "\"extra\":{\"cache_config\":{\"text_type\":1,\"use_cache\":false},\"network_level\":7,"
         "\"post_process\":{\"pitch\":0,\"speech_rate\":1},\"music_ext_for_tts\":\"\"}},"
         "\"extra\":{\"enable_text_simple_report\":true,\"enable_section_report\":true,"
-        "\"enable_card_simple_report\":true,\"enable_image_asr_ctx\":true,\"disable_markdown_filter\":true,"
+        "\"enable_card_simple_report\":true,\"enable_image_asr_ctx\":true,\"disable_markdown_filter\":false,"
         "\"enable_asr_audio_context\":false,\"is_server_error_retry\":false,\"uid\":\"%s\","
         "\"extra\":\"{\\\"post_process\\\":{\\\"pitch\\\":0,\\\"speech_rate\\\":1},"
         "\\\"cache_config\\\":{\\\"text_type\\\":1,\\\"use_cache\\\":false},"
@@ -321,9 +386,10 @@ static int build_text_tts_session_json(char *buf, size_t cap)
     return n;
 }
 
-/* A single 320 ms TaskRequest keeps the number of TLS records bounded.
- * Capture adapters can provide arbitrary PCM chunk sizes. */
-enum { BATCH_BYTES = 16 * 320 * sizeof(int16_t) };
+/* A 120 ms TaskRequest fits in a single 4 KiB outgoing TLS record,
+ * including the protocol envelope. Avoid duplicate 10 KiB buffers while
+ * the device is also serving the encrypted microphone connection. */
+enum { BATCH_BYTES = AGENT_INPUT_HZ * 120 / 1000 * sizeof(int16_t) };
 typedef struct {
     voicegenie_client_t *client;
     asr_result_t *result;
@@ -359,7 +425,8 @@ static bool upload(const int16_t *pcm, size_t samples, void *ctx)
     return true;
 }
 
-static voicegenie_client_t *open_session(bool asr, const agent_synthesis_t *stream)
+static voicegenie_client_t *open_session(bool asr, const agent_synthesis_t *stream,
+                                         const agent_speech_ref_t *ref, agent_reply_poll_fn poll)
 {
     static const voicegenie_connect_params_t params = {
         .cookie = DOUBAO_COOKIE,
@@ -368,19 +435,53 @@ static voicegenie_client_t *open_session(bool asr, const agent_synthesis_t *stre
         .tea_uuid = DOUBAO_TEA_UUID,
         .web_tab_id = DOUBAO_WEB_TAB_ID,
     };
-    char *json = malloc(2048);
-    if (!json) return NULL;
-    int len = asr ? build_asr_session_json(json, 2048) : build_text_tts_session_json(json, 2048);
-    voicegenie_client_t *client = len > 0 ? vg_client_create() : NULL;
-    if (client && ((asr ? vg_connect_with_retry(client, &params, 15000) :
-                          vg_connect(client, &params, 8000)) != ESP_OK ||
-                   (stream && stream->interrupted(stream->ctx)) ||
-                   vg_start_session(client, json, 15000) != ESP_OK)) {
-        vg_client_destroy(client);
-        client = NULL;
+    voicegenie_client_t *client = vg_client_create();
+    if (!client) return NULL;
+    int64_t start = engine_now_ms();
+    const char *stage = "connect";
+    char *json = NULL;
+    if ((asr ? vg_connect_with_retry(client, &params, 15000) :
+               vg_connect(client, &params, 8000)) != ESP_OK) goto fail;
+    if (stream && stream->interrupted(stream->ctx)) goto fail;
+    stage = "StartTask";
+    if (vg_start_task(client, poll ? 4000 : 15000) != ESP_OK) goto fail;
+    int64_t ready = engine_now_ms();
+    if (poll) {
+        /* TLS and StartTask overlap model latency. Neither carries text or
+         * a message ID. The producer publishes a stable ID at first delta. */
+        stage = "answer";
+        while (!poll(stream->ctx, &ref)) {
+            if (stream->interrupted(stream->ctx) || !vg_keepalive(client)) goto fail;
+            vTaskDelay(pdMS_TO_TICKS(10) + 1);
+        }
+        if (!ref || stream->interrupted(stream->ctx)) goto fail;
+    }
+    stage = "payload";
+    size_t cap = poll ? 3584 : 2048;
+    json = malloc(cap);
+    if (!json) goto fail;
+    int len = asr ? build_asr_session_json(json, cap) :
+              ref ? build_reply_json(json, cap, ref) : build_text_tts_session_json(json, cap);
+    if (len <= 0) goto fail;
+    if (poll && ref->live_context && !add_live_context(json, cap, ref->live_context)) goto fail;
+    int64_t begin = engine_now_ms();
+    stage = "StartSession";
+    if (vg_start_session(client, json, poll ? 4000 : 15000) != ESP_OK) goto fail;
+    if (ref) {
+        stage = "StartTTS";
+        if (stream->interrupted(stream->ctx) || vg_send_event(client, "StartTTS", json) != ESP_OK)
+            goto fail;
+        printf("[tts] ChatTTS by ID, question=%d warm=%d connect_ms=%u wait_ms=%u session_ms=%u\n",
+               !!ref->question_id[0], !!poll, (unsigned)(ready-start),
+               (unsigned)(begin-ready), (unsigned)(engine_now_ms()-begin));
     }
     free(json);
     return client;
+fail:
+    if (ref || poll) printf("[tts] stopped at %s after %u ms\n", stage, (unsigned)(engine_now_ms()-start));
+    vg_client_destroy(client);
+    free(json);
+    return NULL;
 }
 
 static void close_session(voicegenie_client_t *client, bool ended)
@@ -393,7 +494,7 @@ static const char *recognize(agent_capture_fn capture, agent_delta_fn partial, v
                              char *transcript, size_t capacity)
 {
     transcript[0] = 0;
-    voicegenie_client_t *client = open_session(true, NULL);
+    voicegenie_client_t *client = open_session(true, NULL, NULL, NULL);
     if (!client) return "无法启动语音识别，请检查网络和语音服务配置";
     asr_result_t res = {
         .final_text = transcript, .final_cap = capacity, .partial = partial, .ctx = ctx,
@@ -434,6 +535,9 @@ typedef struct {
     const agent_synthesis_t *stream;
     voicegenie_client_t *client;
     ogg_opus_decoder_t decoder;
+    size_t forwarded_bytes;
+    bool live;
+    int64_t grace_start;
     int64_t last_audio;
     unsigned chunks;
     bool ended;
@@ -456,14 +560,38 @@ static int deliver(const int16_t *pcm, size_t samples, void *arg)
 static bool poll_audio(tts_session_t *s, int wait_ms)
 {
     if (stopped(s) || engine_now_ms() - s->last_audio >= VOICE_TTS_TIMEOUT_MS) return false;
+    /* Some early ID requests never produce audio. Once chat has confirmed
+     * the answer, let the core retry its final ID instead of waiting for the
+     * server's idle timeout. Never restart a stream after any audio. */
+    if (s->live && !s->forwarded_bytes && !s->decoder.decoder &&
+        s->stream->answer_finished(s->stream->ctx)) {
+        if (!s->grace_start) s->grace_start = engine_now_ms();
+        if (engine_now_ms() - s->grace_start > 1400) {
+            puts("[tts] no live audio, retry confirmed ID");
+            return false;
+        }
+    }
     vg_wire_message_t msg;
     esp_err_t err = vg_poll(s->client, wait_ms, &msg);
     if (err == ESP_ERR_TIMEOUT) return true;
-    if (err != ESP_OK || msg.truncated || is_protocol_failure(&msg)) return false;
+    if (err != ESP_OK || msg.truncated) return false;
+    if (is_protocol_failure(&msg)) {
+        printf("[tts] %s status=%ld\n", msg.event, (long)msg.status_code);
+        return false;
+    }
     if (!strcmp(msg.event, "TTSResponse")) {
         if (msg.status_code && msg.status_code != VG_STATUS_OK) return false;
         if (msg.data_len && msg.data) {
+            if (!s->forwarded_bytes && !s->decoder.decoder)
+                printf("[tts] first_audio_ms=%u\n", (unsigned)(engine_now_ms()-s->last_audio));
             s->last_audio = engine_now_ms();
+            /* TTSResponse.data is already Ogg Opus. The next vg_poll reuses
+             * its receive buffer, so deliver each slice synchronously. */
+            if (s->stream->play_ogg_opus) {
+                if (!s->stream->play_ogg_opus(msg.data, msg.data_len, s->stream->ctx)) return false;
+                s->forwarded_bytes += msg.data_len;
+                return true;
+            }
             if (!s->decoder.decoder &&
                 ogg_opus_decoder_init(&s->decoder, AGENT_OUTPUT_HZ, 1) != OGG_OPUS_OK) return false;
             int status = ogg_opus_decoder_feed(&s->decoder, msg.data, msg.data_len, deliver, s);
@@ -479,12 +607,21 @@ static bool poll_audio(tts_session_t *s, int wait_ms)
     return true;
 }
 
+static bool connect_tts(tts_session_t *s)
+{
+    s->client = open_session(false, s->stream, NULL, NULL);
+    s->last_audio = engine_now_ms();
+    return s->client != NULL;
+}
+
 static bool send_text(const char *text, void *ctx)
 {
     tts_session_t *s = ctx;
     if (stopped(s) || s->ended) return false;
     /* When the chat stream pauses, drain audio already produced by the
      * service. Do not block the separate chat producer on audio playback. */
+    /* A manual code-only segment needs no network connection. */
+    if (!s->client && !connect_tts(s)) return false;
     if (!text) return poll_audio(s, 40);
     cJSON *body = cJSON_CreateObject();
     char *payload = body && cJSON_AddStringToObject(body, "text", text)
@@ -493,29 +630,70 @@ static bool send_text(const char *text, void *ctx)
     bool ok = payload && vg_send_event(s->client, "BidirectionalTTS", payload) == ESP_OK;
     cJSON_free(payload);
     if (!ok) return false;
+    if (!s->chunks) puts("[tts] TextTTS");
     s->chunks++;
     return s->chunks % 3 != 0 || poll_audio(s, 0);
+}
+
+static const char *finish_audio(tts_session_t *session, bool ok)
+{
+    while (ok && !session->ended) ok = poll_audio(session, 120);
+    bool cancelled = stopped(session);
+    /* The native reader can skip an entire code block. TextTTS was only
+     * started when it had visible text and must produce a complete stream. */
+    bool silent = !session->chunks && !session->decoder.decoder && !session->forwarded_bytes;
+    /* When forwarding, the receiving decoder checks Ogg completeness. */
+    ok = ok && session->ended &&
+         (silent || session->forwarded_bytes || ogg_opus_decoder_complete(&session->decoder));
+    ESP_LOGI(TAG, "chunks=%u samples=%u opus_bytes=%u ended=%d interrupted=%d heap=%u",
+           session->chunks, (unsigned)session->decoder.samples_output,
+           (unsigned)session->forwarded_bytes, session->ended, cancelled,
+           (unsigned)esp_get_free_heap_size());
+    ogg_opus_decoder_free(&session->decoder);
+    close_session(session->client, session->ended);
+    return ok || cancelled ? NULL : "语音合成、解码或输出中断";
+}
+
+static bool accepts_reply(const char *provider)
+{
+    return provider && !strcmp(provider, "doubao");
+}
+
+static const char *native_reply(const agent_speech_ref_t *ref, const agent_synthesis_t *stream,
+                                agent_reply_poll_fn poll)
+{
+    if (stream->interrupted(stream->ctx)) return NULL;
+    tts_session_t s = { .stream = stream, .live = poll != NULL };
+    s.client = open_session(false, stream, ref, poll);
+    if (!s.client) return "无法启动豆包消息朗读";
+    s.last_audio = engine_now_ms();
+    return finish_audio(&s, true);
+}
+
+static const char *read_reply(const agent_speech_ref_t *ref, const agent_synthesis_t *stream)
+{
+    return native_reply(ref, stream, NULL);
+}
+
+static const char *stream_reply(const agent_synthesis_t *stream, agent_reply_poll_fn poll)
+{
+    return native_reply(NULL, stream, poll);
 }
 
 static const char *synthesize(const agent_synthesis_t *stream)
 {
     tts_session_t s = { .stream = stream };
     if (stopped(&s)) return NULL;
-    s.client = open_session(false, stream);
-    if (!s.client) return "无法启动语音合成，请检查网络和语音服务配置";
-    s.last_audio = engine_now_ms();
-    bool ok = !stopped(&s) && stream->produce(send_text, &s, stream->ctx) &&
-              s.chunks && !s.ended && !stopped(&s) &&
-              vg_send_event(s.client, "EndTTS", "{}") == ESP_OK;
-    while (ok && !s.ended) ok = poll_audio(&s, 120);
-    bool cancelled = stopped(&s);
-    ok = ok && s.ended && ogg_opus_decoder_complete(&s.decoder);
-    ESP_LOGI(TAG, "chunks=%u samples=%u ended=%d interrupted=%d heap=%u",
-           s.chunks, (unsigned)s.decoder.samples_output, s.ended, cancelled,
-           (unsigned)esp_get_free_heap_size());
-    ogg_opus_decoder_free(&s.decoder);
-    close_session(s.client, s.ended);
-    return ok || cancelled ? NULL : "语音合成、解码或输出中断";
+    if (stream->streaming && !connect_tts(&s)) return "无法启动语音合成，请检查网络和语音服务配置";
+    bool ok = stream->produce(send_text, &s, stream->ctx);
+    if (!s.chunks) {
+        /* Silence is a successful result for a code-only response. */
+        ogg_opus_decoder_free(&s.decoder);
+        if (s.client) close_session(s.client, false);
+        return ok || stopped(&s) ? NULL : "无法启动语音合成或读取待朗读文本";
+    }
+    ok = ok && !s.ended && !stopped(&s) && vg_send_event(s.client, "EndTTS", "{}") == ESP_OK;
+    return finish_audio(&s, ok);
 }
 
 static bool configured(void)
@@ -527,5 +705,7 @@ static bool configured(void)
 
 const agent_speech_t doubao_speech = {
     .configured = configured,
+    .ogg_opus_hz = 24000, /* matches the audio_config of both TTS requests */
+    .accepts_reply = accepts_reply, .read_reply = read_reply, .stream_reply = stream_reply,
     .name = "doubao", .recognize = recognize, .synthesize = synthesize,
 };

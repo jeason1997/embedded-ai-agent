@@ -24,6 +24,8 @@ run_test() {
 }
 
 run_test test_core "$HERE/test_core.c" "$CORE/agent.c" "$CORE/sentences.c"
+run_test test_stream_reply -pthread "$HERE/test_stream_reply.c" "$CORE/agent.c" "$CORE/sentences.c"
+run_test test_history "$HERE/test_history.c" "$CORE/history.c" "$CORE/agent.c" "$CORE/sentences.c"
 run_test test_voicegenie_wire -I "$DOUBAO" \
     "$HERE/test_voicegenie_wire.c" "$DOUBAO/voicegenie_wire.c"
 read -ra OPUS <<< "$(pkg-config --cflags --libs opus)"
@@ -38,5 +40,8 @@ else
 fi
 run_test test_compatible_wire -I "$COMPAT" \
     "$COMPAT/tests/test_compatible_wire.c" "$COMPAT/compatible_wire.c" "${JSON[@]}"
+run_test test_history_wire -I "$ROOT/main/frontends" -I "$ROOT/main/platform" \
+    "$HERE/test_history_wire.c" "$ROOT/main/frontends/history_wire.c" \
+    "$CORE/history.c" "$CORE/agent.c" "$CORE/sentences.c" "${JSON[@]}"
 
 echo "host tests passed"

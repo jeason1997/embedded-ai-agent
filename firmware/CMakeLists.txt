@@ -2,7 +2,11 @@ cmake_minimum_required(VERSION 3.16)
 set(AGENT_CHAT "doubao" CACHE STRING "Chat adapter: doubao, deepseek, qwen")
 set(AGENT_SPEECH "auto" CACHE STRING "Speech adapter: auto, doubao, none")
 set(AGENT_I2S "auto" CACHE STRING "Board audio: auto (device_config.h), on, off")
-option(AGENT_WEB "Enable the embedded web page and device WebSocket" ON)
+option(AGENT_WEB "Enable the device WebSocket on port 8080" ON)
+set(AGENT_AUDIO_RATE "12000" CACHE STRING "Mono playback rate in Hz (12000, 16000 or 24000)")
+if(NOT AGENT_AUDIO_RATE MATCHES "^(12000|16000|24000)$")
+    message(FATAL_ERROR "AGENT_AUDIO_RATE must be 12000, 16000 or 24000")
+endif()
 set(AGENT_CONFIG_DIR "" CACHE PATH "Optional directory with a board-specific device_config.h")
 # Keep generated config with the build, so separate -B directories never
 # reuse another chip's target, pin settings or SDK defaults.

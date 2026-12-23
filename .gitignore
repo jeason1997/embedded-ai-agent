@@ -4,6 +4,10 @@ device_session.json
 wifi_credentials.json
 device_config.h
 *.dpapi
+server.key
+server.crt
+device-ca.cer
+device-ca.pem
 .env
 .env.*
 **/data/

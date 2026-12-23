@@ -1,11 +1,14 @@
 #include "agent.h"
+#include "reply_context.h"
 #include "a_bogus.h"
 #include "device_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/time.h>
+#include "esp_log.h"
 #include "esp_random.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -73,7 +76,7 @@ static void gen_uuid(char out[37]) {
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
-static int build_body(char *body, char *inner, const char *text, const char *cid) {
+static int build_body(char *body, char *inner, const char *text, const char *cid, char *uuid) {
     bool need_create = (cid == NULL || cid[0] == 0 || strcmp(cid, "0") == 0);
     const char prefix[] = "{\"text\":\"";
     const char suffix[] = "\"}";
@@ -82,7 +85,7 @@ static int build_body(char *body, char *inner, const char *text, const char *cid
     int len = json_escape(text, inner + offset, WORK_CAP - offset - (sizeof(suffix) - 1));
     if (len < 0) return -1;
     memcpy(inner + offset + len, suffix, sizeof(suffix));
-    char uuid[37], local_id[40];
+    char local_id[40];
     gen_uuid(uuid);
     uint32_t r1 = esp_random() % 100000000u;
     uint32_t r2 = esp_random() % 100000000u;
@@ -111,7 +114,9 @@ static int build_body(char *body, char *inner, const char *text, const char *cid
 typedef struct {
     char line[4096];
     size_t line_len;
-    char conversation_id[AGENT_ID_SIZE];
+    agent_speech_ref_t reply;
+    doubao_reply_context_t routing;
+    bool logged_missing_id;
     int error_code;
     char error_msg[160];
     int answer_chars;
@@ -127,6 +132,73 @@ static sse_ctx_t s_sse;
 static void copy_str(char *dst, size_t dstsz, const char *src) {
     if (!src) src = "";
     snprintf(dst, dstsz, "%s", src);
+}
+
+/* agw-js-conv requests strings. A cJSON double would lose low bits of an ID. */
+static const char *server_id(const cJSON *object, const char *key) {
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, key));
+    return id && *id && strcmp(id, "0") && strncmp(id, "local_", 6) &&
+           agent_valid_id(id) ? id : NULL;
+}
+
+static const agent_speech_ref_t *current_reply(void) {
+    const agent_speech_ref_t *r = &s_sse.reply;
+    return r->conversation_id[0] && r->message_id[0] ? r : NULL;
+}
+
+static bool user_message(const cJSON *object) {
+    const char *role = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "role"));
+    if (!role) role = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "sender_type"));
+    return (role && (!strcasecmp(role, "user") || !strcasecmp(role, "human"))) ||
+           cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(object, "is_from_user"));
+}
+
+static void log_fields(const char *scope, const cJSON *object) {
+    const cJSON *item;
+    cJSON_ArrayForEach(item, object) {
+        if (item->string) ESP_LOGD("doubao_chat", "SSE field %s.%.48s", scope, item->string);
+    }
+}
+
+static void capture_string(char *dst, size_t cap, const cJSON *obj, const char *key)
+{
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, key));
+    if (!*dst && s && *s && strlen(s) < cap) strcpy(dst, s);
+}
+
+/* Only answer events carry the message to read. In particular, an ACK's
+ * message_id identifies the question. reply_id points back to that question. */
+static void observe_answer(const cJSON *inner, const cJSON *message) {
+    agent_speech_ref_t *r = &s_sse.reply;
+    if (!r->live_context) {
+        doubao_reply_context_t *c = &s_sse.routing;
+        const cJSON *ext = cJSON_GetObjectItemCaseSensitive(message, "ext");
+        capture_string(c->local_id, sizeof(c->local_id), message, "local_message_id");
+        capture_string(c->local_id, sizeof(c->local_id), message, "unique_id");
+        capture_string(c->section, sizeof(c->section), message, "section_id");
+        capture_string(c->unique_key, sizeof(c->unique_key), ext, "reply_unique_key");
+        capture_string(c->chat_next, sizeof(c->chat_next), ext, "chat_next");
+    }
+    const char *question = server_id(message, "reply_id");
+    if (!question) question = server_id(inner, "reply_id");
+    if (!question) question = server_id(inner, "question_id");
+    if (!question) question = server_id(message, "question_id");
+    if (question && !r->question_id[0]) {
+        copy_str(r->question_id, sizeof(r->question_id), question);
+        if (!strcmp(r->message_id, question)) r->message_id[0] = 0;
+    }
+    if (!r->message_id[0]) {
+        const char *answer = server_id(message, "message_id");
+        if (!answer || !strcmp(answer, r->question_id)) answer = server_id(inner, "message_id");
+        if (answer && strcmp(answer, r->question_id)) {
+            copy_str(r->message_id, sizeof(r->message_id), answer);
+        }
+    }
+    if (!s_sse.logged_missing_id && (!current_reply() || !r->question_id[0])) {
+        s_sse.logged_missing_id = true;
+        log_fields("event_data", inner);
+        log_fields("message", message);
+    }
 }
 
 static void process_sse_line(const char *line) {
@@ -166,16 +238,15 @@ static void process_sse_line(const char *line) {
         s_sse.error_code = code;
         copy_str(s_sse.error_msg, sizeof(s_sse.error_msg), msg);
     } else if (event_type == 2001 && inner) {
-        cJSON *jcid = cJSON_GetObjectItem(inner, "conversation_id");
-        if (jcid && cJSON_IsString(jcid) && jcid->valuestring[0] && strcmp(jcid->valuestring, "0") != 0) {
-            if (agent_valid_id(jcid->valuestring)) {
-                copy_str(s_sse.conversation_id, sizeof(s_sse.conversation_id), jcid->valuestring);
-            }
-        }
         cJSON *jmsg = cJSON_GetObjectItem(inner, "message");
-        if (jmsg && cJSON_IsObject(jmsg)) {
+        const char *cid = server_id(inner, "conversation_id");
+        if (!cid) cid = server_id(jmsg, "conversation_id");
+        if (cid) copy_str(s_sse.reply.conversation_id, AGENT_ID_SIZE, cid);
+        if (cJSON_IsObject(jmsg) && !user_message(jmsg) && !user_message(inner)) {
             cJSON *jct = cJSON_GetObjectItem(jmsg, "content_type");
             int ct = (jct && cJSON_IsNumber(jct)) ? jct->valueint : 0;
+            bool answer = ct == 10000 || ct == 2001 || ct == 2071;
+            if (answer) observe_answer(inner, jmsg);
             cJSON *jcontent = cJSON_GetObjectItem(jmsg, "content");
             cJSON *content = NULL;
             bool content_owned = false;
@@ -189,7 +260,7 @@ static void process_sse_line(const char *line) {
                 cJSON *jtext = cJSON_GetObjectItem(content, "text");
                 const char *text = (jtext && cJSON_IsString(jtext)) ? jtext->valuestring : "";
                 /* 2008 with no reasoning_content is treated as thinking, not answer */
-                if ((ct == 10000 || ct == 2001 || ct == 2071) && text && text[0]) {
+                if (answer && text && text[0]) {
                     delta = cJSON_DetachItemViaPointer(content, jtext);
                 }
             }
@@ -200,6 +271,9 @@ static void process_sse_line(const char *line) {
     cJSON_Delete(outer);
     /* The callback may start a second TLS session. Only retain the text node. */
     if (delta) {
+        if (current_reply() && !s_sse.reply.live_context) {
+            s_sse.reply.live_context = &s_sse.routing;
+        }
         s_sse.answer_chars += (int)strlen(delta->valuestring);
         if (!s_sse.delta_failed && !s_sse.delta_cb(delta->valuestring, s_sse.delta_ctx)) {
             s_sse.delta_failed = true;
@@ -252,6 +326,9 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
                  agent_delta_fn emit, void *ctx)
 {
     memset(&s_sse, 0, sizeof(s_sse));
+    if (agent_valid_id(prompt->conversation_id) && strcmp(prompt->conversation_id, "0")) {
+        copy_str(s_sse.reply.conversation_id, AGENT_ID_SIZE, prompt->conversation_id);
+    }
     s_sse.delta_cb = emit;
     s_sse.delta_ctx = ctx;
     bool ok = false;
@@ -261,7 +338,8 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
         printf("[error] no memory for chat scratch\n");
         goto done;
     }
-    int body_len = build_body(body, work, prompt->text, prompt->conversation_id);
+    int body_len = build_body(body, work, prompt->text, prompt->conversation_id,
+                              s_sse.routing.query_local_id);
     if (body_len < 0) {
         printf("[error] 输入内容过长或 JSON 编码失败\n");
         goto done;
@@ -328,8 +406,7 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
         printf("[doubao] chat failed (code=%d, done=%d)\n", s_sse.error_code, s_sse.done);
         goto done;
     }
-    copy_str(out_id, AGENT_ID_SIZE, s_sse.conversation_id[0] ?
-             s_sse.conversation_id : prompt->conversation_id);
+    copy_str(out_id, AGENT_ID_SIZE, s_sse.reply.conversation_id);
     ok = true;
 done:
     free(work);
@@ -346,5 +423,5 @@ static bool configured(void)
 const agent_chat_t doubao_chat = {
     .name = "doubao", .persistent = true,
     .configured = configured,
-    .default_id = DEFAULT_CONVERSATION_ID, .chat = chat,
+    .default_id = DEFAULT_CONVERSATION_ID, .chat = chat, .current_reply = current_reply,
 };

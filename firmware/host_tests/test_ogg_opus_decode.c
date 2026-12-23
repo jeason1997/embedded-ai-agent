@@ -140,7 +140,7 @@ static int run_selftest(int out_rate)
 int main(int argc, char **argv)
 {
     if (argc == 1) {
-        return run_selftest(AGENT_OUTPUT_HZ) || run_selftest(24000);
+        return run_selftest(12000) || run_selftest(16000) || run_selftest(24000);
     }
     if (argc != 3) {
         fprintf(stderr, "usage: %s [input.ogg output.pcm]  (no args runs synthetic self-test)\n", argv[0]);

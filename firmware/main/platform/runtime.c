@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "device.h"
+#include "transcript.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -59,13 +60,24 @@ static void set_id(const char *id)
     if (s.agent->chat->persistent) device_save_id(id);
 }
 
+/* The runtime already serializes all frontends. Record one confirmed turn
+ * regardless of the display, including if playback later fails. */
+static bool recorded_event(agent_event_t kind, const char *value, void *ctx)
+{
+    transcript_event(s.agent, &s.request, kind, value);
+    return s.frontend.event(kind, value, ctx);
+}
+
 static void worker(void *arg)
 {
     for (;;) {
         xSemaphoreTake(s.wake, portMAX_DELAY);
         agent_frontend_t frontend = s.frontend;
+        agent_frontend_t recording = frontend;
+        recording.event = recorded_event;
         char id[AGENT_ID_SIZE] = "";
-        agent_run(s.agent, &s.request, &frontend, id);
+        agent_run(s.agent, &s.request, &recording, id);
+        transcript_end();
 
         xSemaphoreTake(s.lock, portMAX_DELAY);
         if (id[0] && agent_valid_id(id)) set_id(id);
@@ -78,6 +90,7 @@ static void worker(void *arg)
 
 esp_err_t runtime_start(const agent_t *agent, const char *id)
 {
+    transcript_start();
     s.agent = agent;
     if (agent_valid_id(id)) strcpy(s.current, id);
     s.lock = xSemaphoreCreateMutex();

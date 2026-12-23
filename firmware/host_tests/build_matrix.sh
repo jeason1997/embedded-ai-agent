@@ -38,7 +38,7 @@ check_build() {
             return 1
         fi
     fi
-    if [[ $web == OFF ]] && grep -aq 'name="device-ws"' "$bin"; then
+    if grep -aq 'name="device-ws"' "$bin"; then
         echo "Unexpected embedded UI in $name" >&2
         return 1
     fi

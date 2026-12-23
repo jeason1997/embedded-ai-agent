@@ -33,10 +33,8 @@ esp_err_t vg_connect(voicegenie_client_t *client, const voicegenie_connect_param
                      int timeout_ms);
 void vg_disconnect(voicegenie_client_t *client);
 
-/*
- * StartTask -> wait TaskStarted -> StartSession -> wait SessionStarted.
- * `session_json` is the JSON body for the StartSession event.
- */
+/* StartTask is independent of the answer ID. StartSession is not. */
+esp_err_t vg_start_task(voicegenie_client_t *client, int timeout_ms);
 esp_err_t vg_start_session(voicegenie_client_t *client, const char *session_json, int timeout_ms);
 
 esp_err_t vg_send_event(voicegenie_client_t *client, const char *event, const char *payload);
