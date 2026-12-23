@@ -3,14 +3,14 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "doubao-web-cli"
-version = "0.1.0"
-description = "Unofficial terminal client that reuses a logged-in Doubao web session (Playwright)."
+name = "embedded-ai-cli"
+version = "0.2.0"
+description = "Terminal client for Embedded AI Agent devices on the local network."
 requires-python = ">=3.10"
-dependencies = ["playwright>=1.40"]
+dependencies = ["websockets>=13"]
 
 [project.scripts]
-doubao-cli = "doubao_cli:main"
+embedded-ai = "device_cli:main"
 
 [tool.setuptools]
-py-modules = ["doubao_cli"]
+py-modules = ["device_cli"]

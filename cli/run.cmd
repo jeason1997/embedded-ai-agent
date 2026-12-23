@@ -1,3 +1,3 @@
 @echo off
 setlocal
-python "%~dp0doubao_cli.py" %*
+python -X utf8 "%~dp0device_cli.py" %*

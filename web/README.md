@@ -1,24 +1,54 @@
-# ESP32 豆包 Web 展示端
+# 嵌入式 AI 助手 Web 端
 
-保留原版聊天界面、历史与控件。**所有 AI、语音识别、语音合成和 Opus 解码都在 ESP32-C3 上运行**；本目录没有豆包账号客户端，也不加载 `har_session.json`。
+Web 端负责文字输入、麦克风采集、音频播放和本机历史。文字、图片链接、语音与朗读都通过一个 WebSocket 发送给设备。**只有设备与 AI 服务通信。** 设备离线时可以查看本机历史，不能发起新请求。
 
-## 启动
+## 使用
+
+先刷入新版固件，从串口日志获取设备的局域网 IPv4 地址。电脑和设备需要能互相访问。
+
+### 从电脑启动
+
+在仓库根目录执行下列命令，将示例 IP 替换为设备的实际地址。运行环境只需 Python 3.10 或更高版本。
 
 ```powershell
-cd F:\DeepSeek\embedded-ai-agent\web
-pip install -r requirements.txt
-python -X utf8 server.py --no-browser
+python -X utf8 web/server.py --device-ws ws://192.168.1.50:8080/ws
 ```
 
-打开 `http://127.0.0.1:8765/`。设备默认地址 `ws://172.16.3.83:8080/ws`，不同时可用 `--esp32-ws ws://<esp-ip>:8080/ws` 启动，或给页面地址加 `?esp=ws://<esp-ip>:8080/ws`。
+Windows 也可双击 `web\start.cmd` 并按提示输入完整的设备 WebSocket 地址。默认打开 [本机页面](http://127.0.0.1:8765/)，命令行启动可加 `--no-browser` 关闭自动打开。
 
-## 后端职责
+- 支持环境变量 `DEVICE_WS`，兼容旧参数 `--esp32-ws` 和环境变量 `ESP32_VOICE_WS`。命令行参数优先。仅接受 `ws://<RFC 1918 局域网 IPv4>:8080/ws`。没有默认设备 IP，网页查询参数不能覆盖目标地址。
+- 浏览器请求麦克风或局域网访问权限时，需要允许才能使用对应功能。WebSocket 在局域网上使用明文传输，请在可信网络上使用。建议保留 HTTP 服务的默认绑定地址 `127.0.0.1`。
+- 右上角显示设备返回的型号和 AI 服务名。断线后点击右上角重试。旧版固件如未实现 `capabilities`，页面会拒绝发送请求。
 
-- `server.py`：仅负责原版静态页、`data/` 历史展示缓存以及协议转发。原版 `POST /api/chat` 转成 ESP32 WebSocket `{"type":"text","text":...,"conversation_id":...}`，把 ESP32 返回的真实文本/会话 ID 转成原版 SSE `meta/delta/error/done`；`POST /api/tts` 转成 ESP32 `{"type":"speak","text":...}`，把 ESP32 回传的 24 kHz PCM 仅加 WAV 头后交给原版播放按钮。没有任何豆包域名请求、Cookie 或模型调用。
-- `static/index.html`：原版 HTML/CSS/DOM 保持不变，只在脚本末尾追加 67 行语音事件绑定。空输入框的原麦克风按钮按需直连 ESP32 `/ws`：先发 `start`，收到 `listening` 才打开真实浏览器麦克风，发送 16 kHz/480 样本/960 B PCM，停止时刷尾块再发 `stop`；实时播放 ESP32 返回的 24 kHz PCM。每轮结束关闭语音 WS，避免与文字转发争用通知 fd；语音超时自动取消；最终转写/回答写入显示缓存。
-- `static/audio_debug.html`：早期底层调试页，仅保留兼容，不是正常入口。
-- `start.cmd`：Windows 启动脚本。
+### 从设备直接打开
 
-## 数据与隐私
+访问 `http://<设备 IP>:8080/`。固件内嵌同一份 `static/index.html`，页面连接当前设备的 `/ws`，不依赖 Python，不读写电脑上的历史。浏览器通常会禁止局域网 HTTP 页面申请麦克风权限，语音输入建议使用上面的本机页面。
 
-`data/index.json` 与 `data/conversations/*.jsonl` 只是已显示消息的本机缓存，已由 `.gitignore` 排除；真正的会话上下文保存在 ESP32 NVS 的 `conv_id` 及豆包服务端。同一会话的文本、语音、朗读由 ESP32 串行处理。浏览器麦克风需要安全上下文（`http://127.0.0.1:8765/` 的 localhost）。
+## 交互
+
+| 功能 | 页面与设备之间的消息 |
+| --- | --- |
+| 能力查询 | 页面发送 `{"type":"capabilities"}`，设备回复 `device`、`provider`、`speech_provider` 和 `text`、`voice`、`tts`、`image` 布尔值。页面据此启用控件。 |
+| 文字对话 | 发送 `text`、`conversation_id` 和 `tts:false`。逐步显示 `delta`，通过 `assistant` 获取会话 ID，收到 `state:idle` 后结束。新对话携带空 ID。 |
+| 图片理解 | 设备声明 `image:true` 后可附加 HTTPS 图片链接。浏览器把 `image_url` 作为文字请求中的字段交给设备，不下载或预览图片。 |
+| 语音输入 | 清空输入框，点麦克风并授权后发送 `start`。设备发出 `state:listening` 后才启用麦克风音轨并上传 16 kHz 单声道 PCM16，每帧 480 个样本。再点一次会发送剩余样本及 `stop`。页面显示设备返回的 `partial`、`transcript` 与回答。 |
+| 朗读 | 点击回答下方的扬声器，发送 `speak`。长文本分段提交，每段等待设备空闲。朗读和语音回答均使用设备发来的 PCM16，采样率由 `state:speaking` 的 `sample_rate` 指定。 |
+
+每轮只能执行一个请求。文字和文本附件合计不超过 1800 个 UTF-8 字节，图片链接最多 768 字节，编码后的单条上行 JSON 消息最多 4096 字节。点击停止回复会关闭本轮连接并重新连接设备。
+
+[调试模式](http://127.0.0.1:8765/?debug=1) 使用相同的交互流程，额外显示状态事件、音频帧计数、采集峰值和 RMS。首次授权后可以选择输入设备。旧地址 `/static/audio_debug.html` 会跳转到该模式。
+
+## 本机历史
+
+`server.py` 只提供页面、设备地址配置和显示缓存。它不加载 AI 凭据，也没有聊天或语音转发接口。浏览器只向本机 `/api/history` 提交设备已确认的文字问答和会话标识。图片链接字段仅在历史里标记为“附图片链接”。本机不保存音频。
+
+记录保存在 `web/data/`，按服务商和会话 ID 区分。升级前的缓存按豆包会话读取。切换服务商后，旧会话仍可查看，请新建对话再发送。删除记录仅影响本机。AI 上下文由固件和对应服务管理，打开本机历史不会自动重传旧消息。
+
+## 检查
+
+在仓库根目录运行以下测试。两组测试均不连接或模拟设备。运行 JavaScript 测试需要 Node.js 18 或更新版本。
+
+```powershell
+python -X utf8 -m unittest discover -s web/tests
+node --test web/tests/protocol.test.cjs
+```

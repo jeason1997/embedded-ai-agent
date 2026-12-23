@@ -1,354 +1,233 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Display-only shell + local transcript cache.
+"""Serve one device UI and a local transcript cache. No outbound network client."""
 
-No Doubao cookie, no AI network client. Text/voice/ASR/TTS/Opus all run on the
-ESP32; this process only serves the original UI and stores the transcript that
-the browser received from ESP32 so refresh can display it again.
-"""
 from __future__ import annotations
-import argparse, json, os, re, struct, threading, time, urllib.parse, webbrowser
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from websockets.sync.client import connect as ws_connect
 
 ROOT = Path(__file__).resolve().parent
-STATIC_DIR = ROOT / "static"
-DATA_DIR = ROOT / "data"
-INDEX_FILE = DATA_DIR / "index.json"
-CONV_DIR = DATA_DIR / "conversations"
-LOCK = threading.RLock()
-ESP32_WS = os.environ.get("ESP32_VOICE_WS", "ws://172.16.3.83:8080/ws")
+PAGE = ROOT / "static" / "index.html"
+DEVICE_META = b'<meta name="device-ws" content="">'
+PROVIDER = re.compile(r"[a-z0-9_-]{1,32}")
+CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{1,63}")
+LEGACY_PROVIDER = "doubao"  # Existing unqualified IDs predate multi-provider firmware.
+LAN = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
-def _path(cid: str) -> Path:
-    return CONV_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", str(cid)) + ".jsonl")
+def device_endpoint(url: str) -> str:
+    """Accept only the firmware's LAN WebSocket route. Never resolve a hostname."""
+    match = re.fullmatch(r"ws://([0-9.]+):8080/ws", url)
+    if match:
+        address = ipaddress.IPv4Address(match[1])
+        if any(address in subnet for subnet in LAN):
+            return url
+    raise ValueError("请指定设备的局域网 IPv4 地址，例如 ws://192.168.1.50:8080/ws")
 
 
-def _index() -> dict:
-    try:
-        x = json.loads(INDEX_FILE.read_text("utf-8"))
-        if isinstance(x.get("conversations"), list):
-            return x
-    except Exception:
-        pass
-    return {"conversations": []}
+class TranscriptCache:
+    """Local display history. Only the device owns model-side conversation state."""
+
+    def __init__(self, directory: Path):
+        self.index_file = directory / "index.json"
+        self.conversations = directory / "conversations"
+        self.lock = threading.RLock()
+
+    def _index(self) -> list[dict]:
+        try:
+            rows = json.loads(self.index_file.read_text("utf-8"))["conversations"]
+        except FileNotFoundError:
+            return []
+        for row in rows:
+            row.setdefault("provider", LEGACY_PROVIDER)
+            row.setdefault("conversation_id", row["id"])
+        return rows
+
+    def _save(self, rows: list[dict]) -> None:
+        tmp = self.index_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"conversations": rows}, ensure_ascii=False), "utf-8")
+        os.replace(tmp, self.index_file)
+
+    def _path(self, key: str) -> Path:
+        # Keep the original on-disk location for pre-existing transcripts.
+        return self.conversations / (re.sub(r"[^A-Za-z0-9_.-]", "_", key) + ".jsonl")
+
+    def list(self) -> list[dict]:
+        with self.lock:
+            return sorted(self._index(), key=lambda c: c.get("updated", 0), reverse=True)
+
+    def append(self, provider: str, cid: str, user: str, answer: str) -> str:
+        if not PROVIDER.fullmatch(provider) or not CONVERSATION_ID.fullmatch(cid):
+            raise ValueError("无效的服务商或会话标识")
+        if not user.strip() or not answer.strip():
+            raise ValueError("问答内容不能为空")
+        key = cid if provider == LEGACY_PROVIDER else f"{provider}.{cid}"
+        with self.lock:
+            self.conversations.mkdir(parents=True, exist_ok=True)
+            rows = self._index()
+            meta = next((row for row in rows if row["id"] == key), None)
+            now = time.time()
+            if not meta:
+                title = " ".join(user.split())
+                meta = {"id": key, "provider": provider, "conversation_id": cid,
+                        "title": title[:28] + ("…" if len(title) > 28 else ""),
+                        "created": now, "count": 0}
+                rows.append(meta)
+            with self._path(key).open("a", encoding="utf-8") as f:
+                for role, content in (("user", user), ("assistant", answer)):
+                    row = {"role": role, "content": content, "time": now}
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            meta.update(updated=now, preview=answer[:80], count=meta["count"] + 2)
+            self._save(rows)
+        return key
+
+    def read(self, key: str, limit: int, before: int | None) -> dict | None:
+        with self.lock:
+            meta = next((row for row in self._index() if row["id"] == key), None)
+            if not meta:
+                return None
+            total = meta.get("count", 0)
+            end = total if before is None else max(0, min(before, total))
+            start = max(0, end - max(1, min(limit, 80)))
+            messages = []
+            path = self._path(key)
+            if path.exists():
+                with path.open(encoding="utf-8") as f:
+                    for i, line in enumerate(f):
+                        if i >= end:
+                            break
+                        if i >= start:
+                            messages.append(dict(json.loads(line), index=i))
+            return {"conversation": meta, "messages": messages, "total": total,
+                    "has_more": start > 0, "next_before": start}
+
+    def remove(self, key: str) -> bool:
+        with self.lock:
+            rows = self._index()
+            kept = [row for row in rows if row["id"] != key]
+            if len(kept) == len(rows):
+                return False
+            self._save(kept)
+            self._path(key).unlink(missing_ok=True)
+            return True
 
 
-def _save_index(idx: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = INDEX_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(idx, ensure_ascii=False, separators=(",", ":")), "utf-8")
-    os.replace(tmp, INDEX_FILE)
-
-
-def _title(text: str) -> str:
-    t = " ".join((text or "").split())
-    return (t[:28] + "…") if len(t) > 28 else (t or "新对话")
-
-
-def append_history(cid: str, title: str, msgs: list[dict]) -> None:
-    if not cid or not msgs:
-        return
-    with LOCK:
-        CONV_DIR.mkdir(parents=True, exist_ok=True)
-        idx = _index()
-        meta = next((c for c in idx["conversations"] if c.get("id") == cid), None)
-        now = time.time()
-        if not meta:
-            meta = {"id": cid, "title": title or "新对话", "created": now, "updated": now, "preview": "", "count": 0}
-            idx["conversations"].append(meta)
-        if title and meta.get("title") in ("", "新对话"):
-            meta["title"] = title
-        with open(_path(cid), "a", encoding="utf-8") as f:
-            for m in msgs:
-                f.write(json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n")
-        meta["count"] = int(meta.get("count", 0)) + len(msgs)
-        meta["updated"] = now
-        for m in reversed(msgs):
-            if m.get("content"):
-                meta["preview"] = str(m["content"])[:80]
-                break
-        _save_index(idx)
-
-
-def read_page(cid: str, limit: int, before: int | None) -> dict | None:
-    with LOCK:
-        idx = _index()
-        meta = next((c for c in idx["conversations"] if c.get("id") == cid), None)
-        if not meta:
-            return None
-        p = _path(cid)
-        total = int(meta.get("count", 0))
-        end = total if before is None else max(0, min(before, total))
-        start = max(0, end - max(1, min(limit, 80)))
-        msgs = []
-        if p.exists():
-            for i, line in enumerate(p.read_text("utf-8").splitlines()):
-                if i >= end:
-                    break
-                if i < start:
-                    continue
-                try:
-                    m = json.loads(line)
-                    m["index"] = i
-                    msgs.append(m)
-                except Exception:
-                    pass
-        meta = dict(meta)
-        meta["count"] = total
-        return {"conversation": {"id": cid, "title": meta.get("title", "新对话")}, "messages": msgs,
-                "total": total, "has_more": start > 0, "next_before": start}
+class DisplayServer(ThreadingHTTPServer):
+    def __init__(self, address, device_ws: str, data_dir=ROOT / "data"):
+        self.device_ws = device_endpoint(device_ws)
+        self.cache = TranscriptCache(data_dir)
+        super().__init__(address, Handler)
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ESP32Display/2.0"
+    server: DisplayServer
+
     def log_message(self, fmt, *args):
-        return
-    def send_json(self, obj, status=200):
-        b = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        pass
+
+    def respond(self, body: bytes, mime: str, status=200):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                         "form-action 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         f"img-src data:; connect-src 'self' {self.server.device_ws}")
         self.end_headers()
-        self.wfile.write(b)
-    def body_json(self):
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            return json.loads(self.rfile.read(n).decode("utf-8"))
-        except Exception:
-            return {}
+        self.wfile.write(body)
+
+    def send_json(self, value, status=200):
+        self.respond(json.dumps(value, ensure_ascii=False).encode(), "application/json", status)
+
     def do_GET(self):
-        u = urllib.parse.urlsplit(self.path)
-        p = urllib.parse.unquote(u.path)
-        q = urllib.parse.parse_qs(u.query)
-        if p == "/api/status":
-            self.send_json({"ok": True, "display_only": True}); return
-        if p == "/api/conversations":
-            with LOCK:
-                rows = sorted(_index()["conversations"], key=lambda c: c.get("updated", 0), reverse=True)
-            self.send_json({"conversations": rows}); return
-        if p.startswith("/api/messages/"):
-            r = read_page(p[len("/api/messages/"):], int(q.get("limit", ["30"])[0]), int(q["before"][0]) if "before" in q else None)
-            if r is None:
-                self.send_json({"error": "conversation not found"}, 404)
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        query = urllib.parse.parse_qs(url.query)
+        if path in ("/", "/index.html", "/static/index.html"):
+            # Raw firmware serves the same file with empty content, selecting its own /ws.
+            meta = f'<meta name="device-ws" content="{self.server.device_ws}">'.encode()
+            self.respond(PAGE.read_bytes().replace(DEVICE_META, meta, 1), "text/html")
+        elif path == "/static/audio_debug.html":
+            self.send_response(302)
+            self.send_header("Location", "/?debug=1")
+            self.end_headers()
+        elif path == "/api/status":
+            self.send_json({"display_only": True, "device_ws": self.server.device_ws})
+        elif path == "/api/conversations":
+            self.send_json({"conversations": self.server.cache.list()})
+        elif path.startswith("/api/messages/"):
+            try:
+                page = self.server.cache.read(path.removeprefix("/api/messages/"),
+                                              int(query.get("limit", ["30"])[0]),
+                                              int(query["before"][0]) if "before" in query else None)
+            except ValueError:
+                self.send_json({"error": "无效的分页参数"}, 400)
+                return
+            if page:
+                self.send_json(page)
             else:
-                self.send_json(r)
-            return
-        if p == "/favicon.ico":
-            self.send_response(204); self.end_headers(); return
-        if p.startswith("/api/"):
-            self.send_json({"error": "PC is display-only; inference and TTS are on ESP32"}, 410); return
-        if p in ("/", "/index.html"):
-            f = STATIC_DIR / "index.html"
-        elif p.startswith("/static/"):
-            f = (STATIC_DIR / p[len("/static/"):]).resolve()
-            if STATIC_DIR.resolve() not in f.parents:
-                self.send_error(403); return
+                self.send_json({"error": "找不到本机记录"}, 404)
         else:
-            self.send_error(404); return
-        if not f.is_file():
-            self.send_error(404); return
-        data = f.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8" if f.suffix == ".html" else "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+            self.send_error(404)
+
     def do_POST(self):
-        p = urllib.parse.urlsplit(self.path).path
-        if p == "/api/chat":
-            self.proxy_chat(); return
-        if p == "/api/tts":
-            self.proxy_tts(); return
-        if p == "/api/history":
-            o = self.body_json()
-            cid = str(o.get("conversation_id") or "").strip()
-            user = str(o.get("user") or "").strip()
-            assistant = str(o.get("assistant") or "").strip()
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", cid) or not user or not assistant:
-                self.send_json({"error": "valid conversation_id, user, assistant required"}, 400); return
-            now = time.time()
-            append_history(cid, _title(user), [
-                {"role": "user", "content": user, "time": now},
-                {"role": "assistant", "content": assistant, "thinking": "", "images": [], "time": now},
-            ])
-            self.send_json({"ok": True, "conversation_id": cid, "title": _title(user)}); return
-        self.send_json({"error": "PC is display-only; inference and TTS are on ESP32"}, 410)
+        if urllib.parse.urlsplit(self.path).path != "/api/history":
+            self.send_json({"error": "请通过设备 /ws 发起请求"}, 404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 8 * 1024 * 1024 or self.headers.get_content_type() != "application/json":
+                raise ValueError
+            body = json.loads(self.rfile.read(size))
+            fields = [body[k] for k in ("provider", "conversation_id", "user", "assistant")]
+            if not all(isinstance(field, str) for field in fields):
+                raise ValueError
+            key = self.server.cache.append(*fields)
+        except (ValueError, KeyError, TypeError):
+            self.send_json({"error": "本机记录格式或大小不符合要求"}, 400)
+            return
+        self.send_json({"id": key})
 
-    def sse(self, obj):
-        self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8"))
-        self.wfile.flush()
-
-    def proxy_chat(self):
-        """Translate the original UI's SSE API into ESP32 text/voice WS events.
-        No model call happens here: this is only a compatibility relay to the device.
-        """
-        o = self.body_json()
-        text = str(o.get("message") or "").strip()
-        cid = str(o.get("conversation_id") or "").strip()
-        if not text:
-            self.send_json({"error": "message required"}, 400); return
-        try:
-            ws = ws_connect(ESP32_WS, open_timeout=5, max_size=None)
-        except Exception as e:
-            self.send_json({"error": f"无法连接 ESP32：{e}"}, 502); return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        answer = ""
-        got_cid = cid
-        sent_meta = False
-        try:
-            ws.send(json.dumps({"type": "text", "text": text, "conversation_id": cid}, ensure_ascii=False))
-            deadline = time.time() + 480
-            while time.time() < deadline:
-                try:
-                    m = ws.recv(timeout=0.5)
-                except TimeoutError:
-                    continue
-                if not isinstance(m, str):
-                    continue
-                ev = json.loads(m)
-                if ev.get("type") == "delta":
-                    part = str(ev.get("text") or "")
-                    answer += part
-                    self.sse({"type": "delta", "text": part})
-                elif ev.get("type") == "assistant":
-                    # Streaming firmware sends metadata only (text arrived in
-                    # delta events). Accept legacy full-text assistant events.
-                    legacy = str(ev.get("text") or "")
-                    got_cid = str(ev.get("conversation_id") or got_cid or "")
-                    if got_cid and not sent_meta:
-                        self.sse({"type": "meta", "conversation_id": got_cid}); sent_meta = True
-                    if legacy and not answer:
-                        answer = legacy
-                        self.sse({"type": "delta", "text": legacy})
-                elif ev.get("type") == "error":
-                    self.sse({"type": "error", "message": str(ev.get("message") or "ESP32 error")})
-                elif ev.get("type") == "state" and ev.get("state") == "idle":
-                    break
-            else:
-                self.sse({"type": "error", "message": "ESP32 响应超时"})
-            if answer and got_cid and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", got_cid):
-                now = time.time()
-                append_history(got_cid, _title(text), [
-                    {"role": "user", "content": text, "time": now},
-                    {"role": "assistant", "content": answer, "thinking": "", "images": [], "time": now},
-                ])
-            self.sse({"type": "done"})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            try:
-                self.sse({"type": "error", "message": str(e)})
-            except Exception:
-                pass
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
-    def proxy_tts(self):
-        """Ask ESP32 to synthesize/decode text; PC only wraps returned PCM as WAV."""
-        o = self.body_json()
-        text = str(o.get("text") or "").strip()
-        if not text:
-            self.send_json({"error": "text required"}, 400); return
-        try:
-            ws = ws_connect(ESP32_WS, open_timeout=5, max_size=None)
-        except Exception as e:
-            self.send_json({"error": f"无法连接 ESP32：{e}"}, 502); return
-        pcm = bytearray(); err = ""; pcm_rate = 12000
-        try:
-            ws.send(json.dumps({"type": "speak", "text": text}, ensure_ascii=False))
-            deadline = time.time() + 420
-            while time.time() < deadline:
-                try:
-                    m = ws.recv(timeout=0.5)
-                except TimeoutError:
-                    continue
-                if isinstance(m, bytes):
-                    pcm.extend(m); continue
-                ev = json.loads(m)
-                if ev.get("type") == "error":
-                    err = str(ev.get("message") or "ESP32 TTS error")
-                elif ev.get("type") == "state" and ev.get("state") == "speaking" and ev.get("sample_rate"):
-                    pcm_rate = int(ev.get("sample_rate") or 12000)
-                elif ev.get("type") == "state" and ev.get("state") == "idle":
-                    break
-            else:
-                err = err or "ESP32 朗读超时"
-        except Exception as e:
-            err = err or str(e)
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
-        if not pcm:
-            self.send_json({"error": err or "ESP32 没有返回音频"}, 502); return
-        n = len(pcm)
-        wav = (b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, pcm_rate, pcm_rate * 2, 2, 16)
-               + b"data" + struct.pack("<I", n) + bytes(pcm))
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/wav")
-        self.send_header("Content-Length", str(len(wav)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        try:
-            self.wfile.write(wav)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
     def do_DELETE(self):
-        p = urllib.parse.urlsplit(self.path).path
-        if p.startswith("/api/conversations/"):
-            cid = urllib.parse.unquote(p[len("/api/conversations/"):])
-            with LOCK:
-                idx = _index()
-                idx["conversations"] = [c for c in idx["conversations"] if c.get("id") != cid]
-                _save_index(idx)
-            try:
-                _path(cid).unlink()
-            except FileNotFoundError:
-                pass
-            self.send_json({"ok": True, "local_display_only": True}); return
-        self.send_json({"error": "display-only"}, 410)
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        prefix = "/api/conversations/"
+        if path.startswith(prefix) and self.server.cache.remove(path.removeprefix(prefix)):
+            self.send_json({"local_display_only": True})
+        else:
+            self.send_json({"error": "找不到本机记录"}, 404)
 
 
 def main():
-    global ESP32_WS
-    ap = argparse.ArgumentParser(description="Display-only shell for ESP32 Doubao UI")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--no-browser", action="store_true")
-    ap.add_argument("--esp32-ws", default=ESP32_WS)
-    a = ap.parse_args()
-    ESP32_WS = a.esp32_ws
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    srv.daemon_threads = True
-    url = f"http://{a.host if a.host != '0.0.0.0' else '127.0.0.1'}:{a.port}/"
-    print(f"Display-only web shell + transcript cache: {url}")
-    print("No AI endpoints on PC. Page uses ESP32 /ws; only displayed transcripts are cached locally.")
-    if not a.no_browser:
+    parser = argparse.ArgumentParser(description="嵌入式 AI 助手 Web 界面与本机历史")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    default = os.environ.get("DEVICE_WS") or os.environ.get("ESP32_VOICE_WS")
+    parser.add_argument("--device-ws", "--esp32-ws", default=default, required=not default,
+                        type=device_endpoint, metavar="ws://192.168.1.50:8080/ws")
+    args = parser.parse_args()
+    with DisplayServer((args.host, args.port), args.device_ws) as server:
+        host = args.host if args.host != "0.0.0.0" else "127.0.0.1"
+        url = f"http://{host}:{server.server_port}/"
+        print(f"Web 界面 {url}  设备 {server.device_ws}")
+        if not args.no_browser:
+            webbrowser.open(url)
         try:
-            threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-        except Exception:
+            server.serve_forever()
+        except KeyboardInterrupt:
             pass
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("bye")
-    finally:
-        srv.server_close()
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

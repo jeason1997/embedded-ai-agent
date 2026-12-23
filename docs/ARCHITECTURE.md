@@ -1,89 +1,72 @@
-# Architecture: Embedded AI Agent
+# 设备端架构与扩展
 
-## Goals
-
-- Core runs on an embedded MCU (currently ESP32-C3, later other ESP32/S3 or other targets).
-- AI providers are replaceable: **Doubao is the first provider**, not the product boundary. DeepSeek/GPT and other ASR/TTS/LLM providers are future adapters.
-- Audio I/O frontends are replaceable: local I2S microphone/speaker for the standalone device; the browser microphone/speaker for debug sessions. Both feed the same PCM pipeline in the firmware.
-- The computer-based web UI is only a debug surface. It must not become the runtime dependency for the final product.
-
-## Target dataflow
+## 边界
 
 ```text
-Audio input frontend
-  ├─ I2S microphone (16 kHz mono PCM)
-  └─ Web microphone (browser PCM -> WebSocket -> ESP32)
-              │
-              ▼
-        Audio input adapter ──► Provider ASR (Doubao now; DeepSeek/GPT later)
-              │
-              ▼
-        Transcript text
-              │
-              ▼
-        Provider Chat (text / image / tools)
-              │
-              ▼
-        Assistant text
-              │
-              ▼
-        Provider TTS (Doubao voicegenie now; others later)
-              │
-              ▼
-        Ogg/Opus decode on ESP32 (libogg + libopus)
-              │
-              ▼
-        Audio output adapter
-          ├─ I2S amplifier/speaker
-          └─ Web speaker (ESP32 PCM -> WebSocket -> browser AudioContext)
+             设备外                  │                 设备内
+Web ─────┐                          │
+         ├─── 应用消息 / PCM ────────┼── frontends/web.c ───────┐
+CLI ─────┘                          │  frontends/console.c ────┼── platform/runtime.c
+                                    │  frontends/i2s.c ────────┘          │
+                                    │                                 core/agent.c
+                                    │                      ┌─────────────┼─────────────┐
+                                    │                 agent_chat_t   agent_speech_t  agent_spool_t
+                                    │                      │             │             │
+                                    │                HTTP 流式对话     语音服务       设备暂存
 ```
 
-## Current implementation state
+[固件入口](../firmware/main/app_main.c) 将编译选中的对话、语音与临时存储接口组装成一个 `agent_t`。所有端共用一个设备工作线程，只有当前轮的交互端能接收这轮的文本、状态和 PCM。WebSocket 路由和板载驱动可以同时编译，也可以各自关闭。
 
-| Module | Location | State |
-|---|---|---|
-| ESP32 WiFi / SNTP / serial console | `cli/direct/esp32_idf/main/app_main.c` | implemented, tested on real C3 |
-| Doubao pure-C a_bogus + HTTP SSE chat | `a_bogus.c`, `app_main.c` | implemented, tested on real C3 |
-| Doubao image skill | `app_main.c`, web | tested (web and device path) |
-| ESP32 WebSocket virtual audio bridge (`/ws` on port 8080) | `voice_engine.c` | **verified on real ESP32-C3**: 16 kHz virtual-mic PCM in, JSON state/transcripts + decoded 24 kHz TTS PCM out; final Edge debug-page run had dropped=0, exact transcript, 97 TTS PCM frames received, no reboots/errors |
-| Voicegenie protobuf/WSS client | `voicegenie*.c` | implemented and exercised on device: StartTask/StartSession, batched TaskRequest audio (10,240 B), TextTTS, dynamic RX up to 32 KiB, heartbeats/task/seq fields; wire frames match live SDK captures |
-| ESP32 Doubao ASR (voicegenie, request_type=3) | `voice_engine.c` | **verified on device**: 16×640 B PCM batches, interim/final JSON transcript parsing; real C3 returned `你好，这是一次语音合成测试。` through the browser virtual frontend |
-| ESP32 Doubao TTS (voicegenie TextTTS request_type=5) + Ogg/Opus decode | `voice_engine.c`, `ogg_opus_decoder.c` | **verified on device**: BidirectionalTTS/EndTTS, per-page streaming Ogg demux, fixed-point libopus 24 kHz mono decode, live PCM returned to browser; low heap observed 37–55 KiB, recovered after each turn |
-| I2S audio frontend | `voice_engine.c` | implemented with configurable pins and energy VAD; ESP32-C3 builds with I2S on/off; current board has no I2S hardware attached, so physical INMP441/MAX98357A remains unverified |
-| libopus / libogg components | `esp32_idf/components/{opus,ogg}` | libopus 1.3.1 used by runtime decoder; libogg 1.3.5 remains available but runtime uses a small streaming page parser to save ~30 KiB heap on C3 |
-| Web debug front-end | `web/` | implemented: chat, image, code, pagination, remote TTS, audio bridge page |
-| CLI direct client / signer / simulator | `cli/direct`, `cli/doubao_cli.py` | implemented for Doubao; used for protocol validation |
+| 位置 | 职责 |
+| --- | --- |
+| [core/agent.h](../firmware/core/agent.h) 和 [agent.c](../firmware/core/agent.c) | 标准 C 接口、输入检查、识别 → 对话 → 可选朗读的顺序、事件分发。没有供应商、芯片、RTOS 或 HTTP 依赖 |
+| [core/sentences.c](../firmware/core/sentences.c) | 增量 UTF-8 分句，限制每句长度，清理语音文本中的部分 Markdown 标记 |
+| [main/platform](../firmware/main/platform/) | Wi-Fi、时间同步、NVS、Flash 暂存、单工作线程。独占执行以控制内存上限 |
+| [main/boards](../firmware/main/boards/) | `IDF_TARGET` 选择的 I2S 引脚。允许本地配置覆盖 |
+| [main/providers/doubao](../firmware/main/providers/doubao/) | 文字请求与流式响应、VoiceGenie 识别与合成、Ogg/Opus 解码 |
+| [main/providers/compatible](../firmware/main/providers/compatible/) | 千问与 DeepSeek 共用的 Chat Completions 请求、分片 SSE、会话上下文，以及 ESP-IDF HTTPS 传输 |
+| [main/frontends](../firmware/main/frontends/) | 串口、WebSocket 及 I2S 的输入和输出。可按交互端能力只实现部分回调 |
+| [web](../web/) 和 [cli](../cli/) | 连接设备的两个客户端。Web 本机服务提供 HTML、地址和本地历史，浏览器直接打开设备的 WebSocket |
 
-## Provider abstraction (planned)
+## 请求生命周期
 
-```
-provider_api:
-  asr_open/feed/finish/result      (PCM -> text)
-  chat_stream(text, history)       (SSE / JSON -> text, images)
-  tts_open/feed/result/close       (text -> encoded audio frames)
-```
+1. 交互端提交 `agent_request_t` 和 `agent_frontend_t`。运行时验证输入和可用能力，复制请求，然后唤醒工作线程。忙时直接拒绝，其他连接无法更改当前轮的会话或停止采集。
+2. 语音轮次先建立识别连接。服务准备好后核心才发 `AGENT_LISTENING`，交互端通过 `capture` 回调将 PCM 交给识别器。最后一批 PCM 发送完毕或服务端提前结束识别后，释放语音连接。
+3. 对话服务收到文字和可选的图片 URL，逐个回调 `delta`。核心立即将增量交给交互端。需要语音回复时，同时把文字写入临时分区。纯文字请求不使用该分区。
+4. 对话成功才发送 `AGENT_ASSISTANT` 和会话 ID。随后按需从缓存分句合成，解码后的 PCM 交给 `play`。独立朗读 `AGENT_SPEAK` 直接进入分句和合成流程，不发起对话，也不写入历史。
+5. 工作线程记录已确认的会话 ID，释放本轮并通知 `AGENT_IDLE`。若合成失败，已确认的文字仍然有效。WebSocket 断开后会停止向该连接输出，进行中的网络调用可能需要等到下一次回调或超时才能退出。
 
-- `provider_doubao` is the current implementation: a_bogus signing, `/samantha/chat/completion`, voicegenie ASR/TTS.
-- Future providers add separate directories, e.g. `cli/providers/deepseek/`, `cli/providers/openai/`, and firmware components `provider_deepseek`/`provider_openai`.
-- The engine/state machine and audio adapters must not contain Doubao-specific branches; protocol, authentication, signing, and payload building stay inside each provider.
+豆包沿用旧版 NVS 命名空间和 `conv_id` 键。兼容接口仅在设备 RAM 保留一个活动 ID 和最近两轮文字，每轮最多保留用户问题前 768 字节与回复前 1536 字节，保留完整的 UTF-8 字符。图片只附在当前请求里。Web 缓存用于显示，不能恢复设备重启前的 RAM 上下文。
 
-## Audio frontend interface (firmware)
+## 设备协议
 
-```c
-typedef struct audio_frontend {
-    int (*read_pcm)(int16_t *buf, size_t samples);       /* I2S or Web input */
-    int (*write_pcm)(const int16_t *buf, size_t samples);/* I2S or Web output */
-    void *ctx;
-} audio_frontend_t;
-```
+Web 和 CLI 使用同一个 `ws://<设备IPv4>:8080/ws`。客户端先发送 `{"type":"capabilities"}`。固件回复的 `device`、`provider`、`speech_provider` 来自本次编译和配置，布尔字段 `text`、`image`、`voice`、`tts` 指示可用功能。能力查询检查本地参数，不验证云端账号、接线或芯片身份。
 
-- Web frontend: binary WebSocket frames; input 16 kHz mono S16LE (browser sends 480 samples / 960 B / 30 ms and flushes the tail on stop; firmware repacks to 320-sample frames and batches 16 frames per TaskRequest); output is decoded 24 kHz mono S16LE PCM from Doubao TextTTS. Text frames carry JSON status/partial/final transcript/assistant/error events. `sdkconfig.defaults` raises lwIP TCP windows to 32 KiB so browser streaming does not stall on the default 5760 B window.
-- I2S frontend: same PCM contracts; output routed to I2S DAC/amp instead of WebSocket.
+| 请求 | 输入和响应 |
+| --- | --- |
+| `text` | `text` 必填，可附 `image_url`、`conversation_id` 和 `tts`。依次收到 `thinking`、`delta`、`assistant`、可选的 `speaking` 与 PCM、`idle` |
+| `start` | 可附 `conversation_id`、`tts`。等 `listening` 后发送 PCM 二进制帧。设备可以回传 `partial`，确认 `transcript` 后走文字对话流程 |
+| `stop` | 只结束当前连接的录音，读取完已排队音频后继续识别。中途放弃整轮可关闭连接 |
+| `speak` | 必填 `text`。只合成朗读，先发 `speaking` 和 `sample_rate`，再发 PCM，最后 `idle` |
+| `new` | 空闲时清空当前会话 ID，下次提问创建新会话 |
 
-## Notes / constraints
+状态帧格式为 `{"type":"state","state":"thinking"}`。文字增量在 `delta.text`，完整回答由接收端按序拼接。会话 ID 在 `assistant.conversation_id`。错误在 `error.message`，收到 `idle` 后再开始下一轮。不要在同一连接并发提交多个请求。
 
-- ESP32-C3 has no PSRAM. ASR WSS, chat HTTPS, and TTS WSS are strictly sequential and each client is destroyed before the next TLS stage. Chat scratch buffers are allocated only during a text turn; a 3 MiB factory partition is used because the default 1 MiB app slot was already 93% full before adding the voice core.
-- Real-device verification is documented in `docs/VOICE.md`: Web virtual microphone → C3 ASR → chat → TextTTS → C3 Ogg/Opus decode → `/ws` 24 kHz PCM, including a debug-page run with zero dropped microphone bytes and no reboot. I2S remains an optional compile-time/runtime-triggered frontend for later hardware.
-- Doubao TextTTS returns Ogg Opus pages (`OggS`) in protobuf field 8. `ogg_opus_decoder.c` assembles pages/lacing itself and feeds complete Opus packets to libopus. This avoids libogg's eager ~28 KiB stream allocations while remaining RFC 3533 compliant for continuation pages/packets.
-- The voice worker owns one turn at a time (`voice_engine.c`): capture → ASR → `app_doubao_chat_collect` → TextTTS decode/playback. The WebSocket frontend and I2S frontend produce/consume the same normalized PCM rates; they are not mixed within one turn.
-- Browser audio capture/playback is allowed only as an audio frontend for debug. It must not perform ASR, TTS synthesis, or Opus decoding on behalf of ESP32.
+`conversation_id` 省略时沿用设备当前会话，空串表示新会话，最多 63 个 ASCII 字母、数字、下划线或连字符。省略 `tts` 时随设备的语音合成能力决定。单条文字最长 1800 个 UTF-8 字节，单条 HTTPS 图片链接最长 768 字节。上行 WebSocket 帧上限 4096 字节，不支持分片消息。音频格式见 [语音说明](VOICE.md)。
+
+## 新增适配器
+
+- **开发板** 在 `firmware/main/boards/` 添加与 IDF 目标同名的头文件。相同芯片的不同接线可使用 `AGENT_CONFIG_DIR`。若需要其他编解码器或总线，为其单独实现硬件交互端。迁移到非 ESP-IDF 系统还需要替换任务、存储、网络传输和驱动，核心可继续使用。
+- **对话服务** 在 `main/providers/` 下实现 `agent_chat_t`，提供名称、图片能力、可选配置检查、会话策略和 `chat` 函数。在 [main/CMakeLists.txt](../firmware/main/CMakeLists.txt) 注册源文件和对应的 `chat_symbol`。服务端返回的文本只经 `emit` 交付，回调拒绝时应停止发送并清理资源。
+- **语音服务** 实现 `agent_speech_t`。识别器通过 `capture` 取得音频，合成器将已解码音频送给 `play`。私有协议、鉴权、音频封包与重采样留在适配器内。将源文件与 `AGENT_SPEECH_IMPL` 加入构建选择。
+- **屏幕或其他交互端** 实现 `agent_frontend_t`，从 `event` 更新显示，按需实现采音和播放。使用 `runtime_submit` 提交请求，保持 `ctx` 有效直到收到 `AGENT_IDLE`。阻塞式外设操作应避免拖慢增量接收。
+
+当前协议没有 GPIO 操作、定时任务或任意命令执行接口。未来增加设备控制时，应由固件校验允许的操作及参数，并返回实际执行结果。
+
+## 真机验收
+
+1. 观察串口的目标芯片、对话服务、语音服务和 Wi-Fi 地址，用 CLI 的 `info` 核对能力。断开设备后，确认旧记录仅能查看，新聊天和朗读均无法完成。
+2. 启用 Web，分别测试文字与语音。浏览器的网络面板只应出现本机历史接口和设备的 `/ws`。阻止电脑访问外网、保留局域网以及开发板外网时，应仍能正常对话。
+3. 在一个连接录音时，从另一个连接发文字请求，应收到忙的错误，原连接继续接收音频。断开录音连接，等待清理完成后再发新请求。
+4. 选择千问并发送服务可访问的图片链接。检查输入控件依设备能力启用，电脑不请求图片。只开启文字时检查语音按钮不可用。
+5. 用 `AGENT_WEB=OFF` 和 `AGENT_I2S=on` 独立构建，使用实物麦克风和功放测试 `/talk`、尾音与多句播放，再测试自动监听。
