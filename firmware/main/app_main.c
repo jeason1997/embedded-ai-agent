@@ -18,6 +18,7 @@ static const agent_t agent = {
 #ifdef AGENT_SPEECH_IMPL
     .speech = &AGENT_SPEECH_IMPL,
     .spool = &device_spool,
+    .executor = &runtime_speech,
 #endif
 };
 

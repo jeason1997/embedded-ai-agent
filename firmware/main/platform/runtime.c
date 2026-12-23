@@ -4,8 +4,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_heap_caps.h"
 
-/* A single worker serializes all TLS sessions and conversation updates. */
+/* One worker owns each conversation turn, including its optional audio task. */
 static struct {
     const agent_t *agent;
     SemaphoreHandle_t lock;
@@ -18,6 +19,38 @@ static struct {
     char text[AGENT_TEXT_MAX + 1];
     char image[AGENT_IMAGE_MAX + 1];
 } s;
+
+/* Only the turn owner starts and joins this task. On a constrained heap
+ * the core consumes the same spool once the chat connection is closed. */
+static struct {
+    void (*run)(void *);
+    void *ctx;
+    SemaphoreHandle_t done;
+} speech_job;
+
+static void speech_worker(void *arg)
+{
+    speech_job.run(speech_job.ctx);
+    xSemaphoreGive(speech_job.done);
+    vTaskDelete(NULL);
+}
+
+static bool start_speech(void (*run)(void *), void *ctx)
+{
+    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < 86016) return false;
+    if (!speech_job.done) speech_job.done = xSemaphoreCreateBinary();
+    if (!speech_job.done) return false;
+    speech_job.run = run;
+    speech_job.ctx = ctx;
+    return xTaskCreate(speech_worker, "agent_tts", 12288, NULL, 5, NULL) == pdPASS;
+}
+
+static void join_speech(void)
+{
+    xSemaphoreTake(speech_job.done, portMAX_DELAY);
+}
+
+const agent_executor_t runtime_speech = { .start = start_speech, .join = join_speech };
 
 static void set_id(const char *id)
 {

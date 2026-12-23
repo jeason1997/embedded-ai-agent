@@ -44,6 +44,11 @@ section{margin:0 0 30px}
 .tok-keyword{color:#c792ea}.tok-string{color:#c3e88d}.tok-comment{color:#6f7b84;font-style:italic}.tok-number{color:#f78c6c}
 .assistant-actions{display:flex;align-items:center;gap:2px;margin-top:6px;color:#8d8d93;min-height:28px}
 .assistant-actions button{width:29px;height:29px;padding:6px;color:#8d8d93}.assistant-actions button:hover{background:#29292d;color:#fff}.assistant-actions button.active{color:var(--accent);background:#2e2a21}.assistant-actions button.loading{opacity:.45}.assistant-actions .tm{margin-left:5px;font-size:11px;color:#6f6f75}.assistant-actions svg{width:16px;height:16px}
+.speakbtn.active .wave,.speakbtn.loading .wave{animation:speak-wave 1.15s ease-in-out infinite}
+.speakbtn.active .outer,.speakbtn.loading .outer{animation-delay:.18s}
+.assistant-actions .speakbtn.loading{color:var(--accent);opacity:.8}
+@keyframes speak-wave{0%,90%,100%{opacity:.16}40%,60%{opacity:1}}
+@media(prefers-reduced-motion:reduce){.speakbtn.active .wave,.speakbtn.loading .wave{animation:none}}
 .thinkbox{margin:2px 0 10px;color:#8c8c92;font-size:13px}.thinkbox summary{cursor:pointer;width:fit-content;user-select:none}.thinkbox .think{white-space:pre-wrap;border-left:2px solid #36363b;padding:6px 0 6px 12px;margin-top:6px;line-height:1.7}
 .error-text{color:#ff8a80;font-size:14px;white-space:pre-wrap;margin-top:8px}
 #blank{text-align:center;margin:15vh auto 0;padding:0 18px;max-width:700px}#blank .logo{width:46px;height:46px;border-radius:14px;margin:0 auto 20px}#blank .logo svg{width:28px;height:28px}#blank h1{font-size:26px;font-weight:600;letter-spacing:-.4px;margin:0 0 10px}#blank p{color:#96969c;font-size:13px;margin:0 0 22px}
@@ -160,6 +165,69 @@ function* speechSegments(text){
   if(part)yield part
 }
 
+// The device owns one untagged stream. No new request can be sent before
+// the current stream's idle, including after an interrupt.
+class TurnQueue {
+  active=null
+  queued=null
+
+  get inputBusy(){
+    const current=this.queued||this.active
+    return !!current&&!current.playback
+  }
+
+  interrupt(){
+    const active=this.active
+    if(!active?.playback||active.muted)return false
+    active.muted=true
+    active.remaining=null
+    return true
+  }
+
+  add(job){
+    if(!this.active)this.active=job
+    else if(this.active.muted&&!this.queued)this.queued=job
+    else throw Error('上一轮请求尚未结束')
+  }
+
+  idle(){
+    this.active=this.queued
+    this.queued=null
+    return this.active
+  }
+}
+
+// Express time in the AudioContext clock, not in WebSocket arrival times.
+// Give the first packet a short lead, keep every following packet contiguous,
+// and increase the lead only when the network actually runs out of audio.
+class PcmClock {
+  until=0
+  misses=0
+  collectingSince=null
+  slow=false
+
+  needsBuffer(now,seconds){
+    if(this.until>now+0.004)return false
+    // A deadline alone can't guarantee audio will arrive in time. Require
+    // actual samples on startup and after a gap. Detect slow initial bursts
+    // independently of the AI's time to first audio.
+    if(this.collectingSince===null)this.collectingSince=now
+    if(this.until||now-this.collectingSince>seconds+0.12)this.slow=true
+    return seconds<(this.slow?1.2:0.24)
+  }
+
+  schedule(now,samples,rate){
+    this.collectingSince=null
+    if(this.until<now+0.004){
+      if(this.until)this.misses++
+      this.until=now+Math.min(1,0.42+this.misses*0.18)
+    }
+    const at=this.until
+    this.until+=samples/rate
+    return at
+  }
+}
+
 </script>
 <script>
 'use strict'
@@ -169,14 +237,13 @@ const icons={
  bot:'M12 3v3M5 6h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V8q0-2 2-2M8.5 11v4m7-4v4',
  plus:'M12 4v16M4 12h16',up:'M12 19V5m-6 6 6-6 6 6',stop:'M6 6h12v12H6z',
  mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4',
- sound:'M4 9h3l5-4v14l-5-4H4zM15 8q4 4 0 8m2-11q6 7 0 14',
  copy:'M9 8h10v12H9zM5 16V4h10v2',trash:'M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v6m4-6v6',check:'M5 12l4 4 10-10'}
 const svg=name=>'<svg viewBox="0 0 24 24"><path d="'+icons[name]+'"/></svg>'
 for(const e of document.querySelectorAll('[data-i]'))e.insertAdjacentHTML('afterbegin',svg(e.dataset.i))
 
 const MAX_LOADED=60
 let conversations=[],currentId='',currentKey='',currentProvider='',messages=[],hasMore=false,nextBefore=null,loadingOlder=false
-let busy=false,attached=null,activeTurn=null,tipTimer,stickBottom=true
+let attached=null,activeTurn=null,tipTimer,stickBottom=true
 const configuredUrl=document.querySelector('meta[name="device-ws"]').content
 const deviceUrl=configuredUrl||((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws')
 const debug=new URLSearchParams(location.search).get('debug')==='1'
@@ -253,7 +320,7 @@ class Device {
   deadline=0
 
   connect(){
-    if(busy)return
+    if(turns.active)return
     this.close()
     if(!configuredUrl&&!['http:','https:'].includes(location.protocol)){
       this.close('请通过设备主页或本机 Web 服务打开页面')
@@ -292,7 +359,7 @@ class Device {
             data.tts&&'语音播放',data.image&&'图片链接'
           ].filter(Boolean).join(' · ')||'设备未启用交互功能'
           updateAction()
-        }else if(turn){
+        }else if(turns.active){
           onDeviceEvent(data)
         }
       }catch(e){
@@ -309,11 +376,13 @@ class Device {
     this.socket=null
     this.info=null
     socket?.close()
+    dropQueued()
+    speaker.stop()
     if(reason){
       trace(reason)
       state('未连接 · 重试',false,true)
       $('deviceInfo').textContent=reason+'，点击右上角重试'
-      if(turn)return finish(reason)
+      if(turns.active)return finish(reason)
     }
     updateAction()
   }
@@ -330,49 +399,101 @@ const device=new Device()
 /* Browser peripherals only. Audio is raw PCM from/to the device. */
 class Speaker {
   context=null
-  until=0
+  clock=new PcmClock()
   sources=new Set()
   button=null
+  pending=[]
+  samples=0
+  rate=0
+  timer=0
+  ended=false
 
-  prepare(button){
-    this.stop()
+  prepare(){
+    // Must be called from a user gesture, before the device starts responding.
     if(!this.context)this.context=new AudioContext()
     if(this.context.state==='suspended')this.context.resume().catch(()=>notice('请允许网页播放声音'))
+    this.ended=false
+  }
+
+  attach(button){
+    if(!button||this.button===button)return
     this.button=button
-    button?.classList.add('loading')
+    button.title='停止朗读'
+    button.setAttribute('aria-label',button.title)
+    button.setAttribute('aria-pressed','true')
+    button.classList.add(this.sources.size?'active':'loading')
   }
 
   play(bytes,rate){
     if(!Number.isInteger(rate)||rate<8000||rate>96000||bytes.byteLength%2)
       throw Error('设备未提供有效的 PCM 格式')
     if(!bytes.byteLength)return
-    const ctx=this.context, samples=new Int16Array(bytes)
-    const buffer=ctx.createBuffer(1,samples.length,rate), channel=buffer.getChannelData(0)
-    for(let i=0;i<samples.length;i++)channel[i]=samples[i]/32768
+    if(rate!==this.rate)this.flush()
+    this.rate=rate
+    const pcm=new Int16Array(bytes)
+    this.pending.push(pcm)
+    this.samples+=pcm.length
+    // finish() bypasses the startup threshold for short utterances.
+    const now=this.context.currentTime
+    if(this.clock.needsBuffer(now,this.samples/rate))return
+    // Once playing, flush partial blocks before the next audio deadline.
+    const lead=this.clock.until-now
+    if(lead<0.12||this.samples>=rate*(lead>0.6?0.2:0.08))this.flush()
+    else if(!this.timer)this.timer=setTimeout(()=>this.flush(),lead>0.6?160:65)
+  }
+
+  flush(){
+    clearTimeout(this.timer)
+    this.timer=0
+    if(!this.samples)return
+    const ctx=this.context
+    const buffer=ctx.createBuffer(1,this.samples,this.rate),channel=buffer.getChannelData(0)
+    let index=0
+    for(const part of this.pending){
+      for(let i=0;i<part.length;i++)channel[index++]=part[i]/32768
+    }
+    this.pending.length=0
+    this.samples=0
     const source=ctx.createBufferSource()
     source.buffer=buffer
     source.connect(ctx.destination)
     this.sources.add(source)
     source.onended=()=>{
-      this.sources.delete(source)
-      if(!this.sources.size&&!turn){this.stop();updateAction()}
+      if(!this.sources.delete(source))return
+      if(this.ended&&!this.sources.size)this.stop()
     }
     this.button?.classList.remove('loading')
     this.button?.classList.add('active')
-    if(this.until<ctx.currentTime)this.until=ctx.currentTime+0.15
-    source.start(this.until)
-    this.until+=buffer.duration
+    const misses=this.clock.misses
+    source.start(this.clock.schedule(ctx.currentTime,buffer.length,this.rate))
+    if(misses!==this.clock.misses)trace('播放缓冲耗尽 '+this.clock.misses+' 次')
+  }
+
+  finish(){
+    this.flush()
+    this.ended=true
+    if(!this.sources.size)this.stop()
   }
 
   stop(){
+    clearTimeout(this.timer)
+    this.timer=0
+    this.pending.length=0
+    this.samples=0
     for(const source of this.sources){
       source.onended=null
       source.stop()
+      source.disconnect()
     }
     this.sources.clear()
-    this.button?.classList.remove('active','loading')
-    this.button=null
-    this.until=0
+    if(this.button){
+      this.button.classList.remove('active','loading')
+      this.button.title='通过设备朗读'
+      this.button.setAttribute('aria-label',this.button.title)
+      this.button.setAttribute('aria-pressed','false')
+      this.button=null
+    }
+    this.clock=new PcmClock()
   }
 }
 const speaker=new Speaker()
@@ -387,18 +508,19 @@ async function listInputs(){
   $('inputDevice').value=selected
 }
 
-// Ask for permission before the device starts its time-limited speech session.
-// The stream stays disabled until the firmware sends "listening".
-async function prepareMicrophone(owner,payload){
+// Ask for permission on an explicit click, even if the previous answer is
+// still draining. Never enable the input track until the device is listening.
+async function prepareMicrophone(owner){
   phase('等待浏览器麦克风权限…')
   owner.pendingPermission=true
+  armWatchdog(owner)
   try{
     const input=$('inputDevice').value
     const stream=await navigator.mediaDevices.getUserMedia({audio:{
       channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true,
       ...(input?{deviceId:{exact:input}}:{})
     }})
-    if(turn!==owner||!device.info){
+    if((turns.active!==owner&&turns.queued!==owner)||!device.info){
       stream.getTracks().forEach(track=>track.stop())
       return
     }
@@ -408,12 +530,14 @@ async function prepareMicrophone(owner,payload){
       trace('麦克风 '+stream.getAudioTracks()[0].label)
       listInputs().catch(()=>{})
     }
-    device.send(payload)
+    clearTimeout(owner.watchdog)
     owner.pendingPermission=false
-    phase('正在建立语音会话…')
-    armWatchdog()
+    if(turns.active===owner)dispatch(owner)
+    else phase('正在等待设备就绪…')
   }catch(e){
-    if(turn===owner)finish('无法开始语音输入：'+e.message)
+    const message='无法开始语音输入：'+e.message
+    if(turns.active===owner)finish(message)
+    else if(turns.queued===owner)dropQueued(message)
   }
 }
 
@@ -424,7 +548,7 @@ async function beginCapture(owner){
     if(!stream)throw Error('没有可用的麦克风')
     ctx=new AudioContext({sampleRate:16000})
     await ctx.resume()
-    if(turn!==owner||!owner.listening)return
+    if(turns.active!==owner||!owner.listening)return
     stream.getAudioTracks().forEach(track=>track.enabled=true)
     const source=ctx.createMediaStreamSource(stream),node=ctx.createScriptProcessor(1024,1,1)
     const pending=new Int16Array(480) // 30 ms of mono PCM16 per WS message.
@@ -436,7 +560,7 @@ async function beginCapture(owner){
       if(++frames%32===0&&debug)trace('发送 '+frames+' 帧 · RMS '+Math.sqrt(sum/total).toFixed(4)+' · 峰值 '+peak.toFixed(3))
     }
     node.onaudioprocess=e=>{
-      if(turn!==owner||!owner.capture)return
+      if(turns.active!==owner||!owner.capture)return
       try{
         for(const sample of e.inputBuffer.getChannelData(0)){
           const value=Math.max(-1,Math.min(1,sample))
@@ -457,21 +581,20 @@ async function beginCapture(owner){
     phase('正在聆听，再点一次停止并发送')
     updateAction()
   }catch(e){
-    if(turn===owner)device.close('无法打开麦克风：'+e.message)
+    if(turns.active===owner)device.close('无法打开麦克风：'+e.message)
   }finally{
     if(!owner.capture)ctx?.close()
   }
 }
 
-function stopCapture(flushTail){
-  if(turn){
-    turn.listening=false
-    turn.microphone?.getTracks().forEach(track=>track.stop())
-    turn.microphone=null
-  }
-  const capture=turn?.capture
+function stopCapture(flushTail,owner=turns.active){
+  if(!owner)return
+  owner.listening=false
+  owner.microphone?.getTracks().forEach(track=>track.stop())
+  owner.microphone=null
+  const capture=owner.capture
   if(!capture)return
-  turn.capture=null
+  owner.capture=null
   try{
     if(flushTail)capture.flush()
   }finally{capture.stop()}
@@ -514,24 +637,28 @@ function renderRooms(){
   }
 }
 
-async function saveHistory(provider,user,answer){
-  try{
+let historyWrites=Promise.resolve()
+function saveHistory(provider,cid,user,answer){
+  historyWrites=historyWrites.then(async()=>{
     const result=await cache('history',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({provider,conversation_id:currentId,user,assistant:answer})
+      body:JSON.stringify({provider,conversation_id:cid,user,assistant:answer})
     })
-    currentKey=result.id
-    localStorage.setItem('agent.lastKey',currentKey)
+    if(currentId===cid&&currentProvider===provider){
+      currentKey=result.id
+      localStorage.setItem('agent.lastKey',currentKey)
+    }
     await loadConversations()
-  }catch(e){notice('无法保存本机记录：'+e.message)}
+  }).catch(e=>notice('无法保存本机记录：'+e.message))
 }
 
 async function selectConversation(key){
-  if(busy||loadingOlder){notice('请等待当前操作结束');return}
+  if(turns.active||loadingOlder){notice('请等待当前操作结束');return}
   speaker.stop()
   loadingOlder=true
   updateAction()
   try{
+    await historyWrites
     const page=await cache('messages/'+encodeURIComponent(key)+'?limit=30')
     currentKey=page.conversation.id
     currentId=page.conversation.conversation_id
@@ -550,7 +677,7 @@ async function selectConversation(key){
 }
 
 function newConversation(){
-  if(busy||loadingOlder){notice('请等待当前操作结束');return}
+  if(turns.active||loadingOlder){notice('请等待当前操作结束');return}
   speaker.stop()
   currentId=currentKey=currentProvider=''
   messages=[]
@@ -571,6 +698,9 @@ function newConversation(){
 
 function renderMessages(preserve){
   const sc=$('scroll'),box=$('chat'),prevH=sc.scrollHeight,prevTop=sc.scrollTop
+  // Reattach a still-playing local tail when pagination rebuilds the DOM.
+  const playing=speaker.button?.message
+  if(playing&&!messages.includes(playing))speaker.stop()
   box.replaceChildren()
   $('blank').hidden=!!messages.length
   for(const m of messages)appendMessage(m)
@@ -579,11 +709,12 @@ function renderMessages(preserve){
 }
 
 async function loadOlder(){
-  if(loadingOlder||!hasMore||!currentKey||busy)return
+  if(loadingOlder||!hasMore||!currentKey||turns.active)return
   loadingOlder=true
   phase('正在加载更早的消息…')
   updateAction()
   try{
+    await historyWrites
     const page=await cache('messages/'+encodeURIComponent(currentKey)+'?limit=30&before='+nextBefore)
     nextBefore=page.next_before
     hasMore=page.has_more
@@ -599,9 +730,10 @@ async function loadOlder(){
 function backToLatest(){selectConversation(currentKey)}
 
 async function deleteConversation(key){
-  if(busy||loadingOlder){notice('请等待当前操作结束');return}
+  if(turns.active||loadingOlder){notice('请等待当前操作结束');return}
   if(!confirm('仅删除这台电脑上的对话记录？设备和云端的记录不会被删除。'))return
   try{
+    await historyWrites
     await cache('conversations/'+encodeURIComponent(key),{method:'DELETE'})
     if(key===currentKey)newConversation()
     await loadConversations()
@@ -612,28 +744,33 @@ async function deleteConversation(key){
 /* Rendering is intentionally passive. Even old transcripts cannot load remote images. */
 function addAssistantActions(sec,msg){
   const bar=add(sec,'div','assistant-actions')
-  if(msg.content){
-    const speak=add(bar,'button','speakbtn')
-    speak.innerHTML=svg('sound')
-    speak.title='通过设备朗读'
-    speak.onclick=()=>{
-      if(speaker.button===speak){
-        if(turn)cancel()
-        else {speaker.stop();updateAction()}
-      }else readAloud(msg.content,speak)
-    }
-    const copy=add(bar,'button','copybtn')
-    copy.innerHTML=svg('copy')
-    copy.title='复制'
-    copy.onclick=async()=>{
-      try{
-        await navigator.clipboard.writeText(msg.content)
-        copy.innerHTML=svg('check')
-        setTimeout(()=>copy.innerHTML=svg('copy'),1300)
-      }catch{notice('复制失败')}
-    }
+  // The first speaking event can precede both the first delta and assistant.
+  // Keep a single set of controls attached to the live reply as it grows.
+  const speak=add(bar,'button','speakbtn')
+  speak.message=msg
+  speak.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+
+    '<path d="M4 9h3l5-4v14l-5-4H4z"/><path class="wave" d="M15 8q4 4 0 8"/>'+
+    '<path class="wave outer" d="M18 5q7 7 0 14"/></svg>'
+  speak.title='通过设备朗读'
+  speak.setAttribute('aria-label',speak.title)
+  speak.setAttribute('aria-pressed','false')
+  if(speaker.button?.message===msg)speaker.attach(speak)
+  speak.onclick=()=>{
+    if(speaker.button===speak)interruptPlayback()
+    else if(msg.content)readAloud(msg.content,speak)
+  }
+  const copy=add(bar,'button','copybtn')
+  copy.innerHTML=svg('copy')
+  copy.title='复制'
+  copy.onclick=async()=>{
+    try{
+      await navigator.clipboard.writeText(msg.content)
+      copy.innerHTML=svg('check')
+      setTimeout(()=>copy.innerHTML=svg('copy'),1300)
+    }catch{notice('复制失败')}
   }
   add(bar,'span','tm',fmtTime(msg.time))
+  return speak
 }
 
 function appendMessage(msg){
@@ -646,7 +783,7 @@ function appendMessage(msg){
   }
   add(sec,'div','reply').innerHTML=renderMarkdown(msg.content,null)
   if(msg.error)add(sec,'div','error-text',msg.error)
-  addAssistantActions(sec,msg)
+  if(msg.content)addAssistantActions(sec,msg)
 }
 
 function beginTurn(text){
@@ -660,19 +797,30 @@ function beginTurn(text){
   scrollBottom(true)
 }
 
-function updateTurn(part){
-  if(!activeTurn||!part)return
-  const {msg,textEl,collapsed}=activeTurn
-  msg.content+=part
-  textEl.innerHTML=renderMarkdown(msg.content,collapsed)
+function renderAnswer(view){
+  view.renderFrame=0
+  view.textEl.innerHTML=renderMarkdown(view.msg.content,view.collapsed)
   if(stickBottom)scrollBottom()
+}
+
+function updateTurn(part){
+  const view=activeTurn
+  if(!view||!part)return
+  view.msg.content+=part
+  // Batch bursts of deltas so Markdown parsing doesn't starve audio dispatch.
+  if(!view.renderFrame)view.renderFrame=requestAnimationFrame(()=>renderAnswer(view))
 }
 
 function finishTurn(error){
   if(!activeTurn)return
-  const {sec,msg}=activeTurn
+  const {sec,msg,renderFrame,button}=activeTurn
+  if(renderFrame){
+    cancelAnimationFrame(renderFrame)
+    renderAnswer(activeTurn)
+  }
   if(error){msg.error=error;add(sec,'div','error-text',error)}
-  addAssistantActions(sec,msg)
+  if(!button&&msg.content)addAssistantActions(sec,msg)
+  if(button&&!msg.content)button.parentElement.remove()
   activeTurn=null
   while(messages.length>MAX_LOADED){
     messages.shift()
@@ -682,8 +830,9 @@ function finishTurn(error){
   if(stickBottom)scrollBottom()
 }
 
-/* Exactly one request and one socket own a turn. */
-let turn=null
+/* Presentation state is independent of the socket's turn ownership. A speaker
+ * can be stopped or replaced even after remote idle while queued PCM plays. */
+const turns=new TurnQueue()
 function updateAction(){
   const info=device.info
   const incompatible=!!(info&&currentProvider&&currentProvider!==info.provider)
@@ -691,7 +840,8 @@ function updateAction(){
   const canSend=!!info&&!readOnly&&!loadingOlder
   const wantsText=!!($('prompt').value.trim()||attached||!$('imageUrl').hidden)
   const button=$('actionBtn')
-  const recording=!!turn?.capture,playing=speaker.sources.size>0
+  const busy=turns.inputBusy
+  const recording=!!turns.active?.capture
   const voice=!!info?.voice&&!wantsText
   $('prompt').disabled=busy||readOnly
   $('prompt').placeholder=incompatible?'当前设备使用其他 AI 服务，请新建对话':
@@ -701,174 +851,244 @@ function updateAction(){
   $('imageBtn').disabled=busy||readOnly
   $('imageUrl').disabled=busy||readOnly
   if(!info?.image)toggleImage(false)
-  $('state').disabled=busy
-  $('newRoom').disabled=$('quickNew').disabled=busy||loadingOlder
+  $('state').disabled=!!turns.active
+  $('newRoom').disabled=$('quickNew').disabled=!!turns.active||loadingOlder
   document.querySelectorAll('.chips button').forEach(b=>b.disabled=busy||!canSend||!info?.text)
   document.querySelectorAll('.speakbtn').forEach(b=>{
     b.hidden=!info?.tts||incompatible
-    b.disabled=loadingOlder||(busy&&speaker.button!==b)
+    b.disabled=loadingOlder||busy
   })
-  button.classList.toggle('stop-mode',!!turn||playing)
-  button.innerHTML=svg(turn||playing?'stop':voice?'mic':'up')
-  button.title=recording?'停止并发送':turn?'停止':playing?'停止播放':voice?'语音输入':'发送'
+  button.classList.toggle('stop-mode',busy)
+  button.innerHTML=svg(busy?'stop':voice?'mic':'up')
+  button.title=recording?'停止并发送':busy?'停止':voice?'语音输入':'发送'
   button.setAttribute('aria-label',button.title)
-  button.disabled=!turn&&!playing&&(busy||!canSend||!(voice||(wantsText&&info?.text)))
+  button.disabled=!busy&&(!canSend||!(voice||(wantsText&&info?.text)))
 }
-
 
 function readAloud(text,button){
   const remaining=speechSegments(text)
-  if(request({type:'speak',text:remaining.next().value},button))turn.remaining=remaining
+  request({type:'speak',text:remaining.next().value},button,remaining)
 }
 
-function armWatchdog(){
-  clearTimeout(turn.watchdog)
-  turn.watchdog=setTimeout(()=>{
-    if(turn?.pendingPermission)finish('等待麦克风授权超时')
-    else device.close('等待设备响应超时')
+function armWatchdog(owner){
+  clearTimeout(owner.watchdog)
+  owner.watchdog=setTimeout(()=>{
+    if(turns.queued===owner)dropQueued('等待麦克风授权超时')
+    else if(turns.active===owner){
+      if(owner.pendingPermission)finish('等待麦克风授权超时')
+      else device.close('等待设备响应超时')
+    }
   },60000)
 }
 
-function request(command,button){
-  if(busy||loadingOlder||(!$('latestBtn').hidden&&command.type!=='speak'))return false
+function dropQueued(message){
+  const job=turns.queued
+  if(!job)return
+  clearTimeout(job.watchdog)
+  stopCapture(false,job)
+  turns.queued=null
+  if(job.button)speaker.stop()
+  if(message)notice(message)
+  phase('')
+  updateAction()
+}
+
+function interruptPlayback(){
+  speaker.stop()
+  if(turns.queued?.kind==='speak')dropQueued()
+  if(turns.interrupt()){
+    phase('')
+    // Older firmware has no interrupt command. Still silence queued PCM
+    // locally and wait for its terminal idle before reusing the socket.
+    if(device.info?.interrupt){
+      try{device.send(encodeCommand({type:'interrupt'}))}
+      catch(e){device.close(e.message);return false}
+    }
+  }
+  updateAction()
+  return true
+}
+
+function request(command,button=null,remaining=null){
+  if(turns.inputBusy||loadingOlder||(!$('latestBtn').hidden&&command.type!=='speak'))return
   const info=device.info
   const capability={text:'text',start:'voice',speak:'tts'}[command.type]
   if(!info?.[capability]||currentProvider&&currentProvider!==info.provider){
     notice('设备未连接或不支持当前操作')
-    return false
+    return
   }
   if(command.type==='start'&&!navigator.mediaDevices?.getUserMedia){
     notice('请从本机 127.0.0.1 的 Web 界面打开麦克风')
-    return false
+    return
   }
-  let payload
-  try{
-    payload=encodeCommand(command)
-    if(command.type!=='text')speaker.prepare(button)
-    else speaker.stop()
-    if(command.type!=='start')device.send(payload)
-  }catch(e){
-    speaker.stop()
-    notice(e.message)
-    return false
+  if(command.type!=='speak')command.tts=info.tts
+  // Reject invalid drafts before stopping the previous answer.
+  try{encodeCommand(command)}
+  catch(e){notice(e.message);return}
+  if(!interruptPlayback())return
+  if(info.tts){
+    try{speaker.prepare()}
+    catch(e){
+      notice('无法打开音频输出：'+e.message)
+      if(command.type==='speak')return
+      command.tts=false
+    }
   }
-  busy=true
-  stickBottom=true
-  turn={kind:command.type,provider:info.provider,rate:0,frames:0,user:'',confirmed:false}
-  if(command.type==='text'){
-    turn.user=command.text+(command.image_url?'\n[附图片链接]':'')
-    beginTurn(turn.user)
-    phase('等待设备回复…')
-  }else if(command.type==='speak')phase('正在请求设备朗读…')
+  const owner={
+    kind:command.type,command,provider:info.provider,rate:0,frames:0,user:'',
+    confirmed:false,playback:command.type==='speak',button,remaining
+  }
+  turns.add(owner)
+  if(button)speaker.attach(button)
+  if(owner.kind==='start')prepareMicrophone(owner)
+  else if(owner===turns.active)dispatch(owner)
+  else if(owner.kind==='text')phase('正在等待设备就绪…')
   updateAction()
-  armWatchdog()
-  if(command.type==='start')prepareMicrophone(turn,payload)
-  return true
+}
+
+function dispatch(owner){
+  if(owner!==turns.active||owner.pendingPermission)return
+  try{
+    // An interrupted reply can still deliver an updated conversation ID.
+    if(owner.kind!=='speak')owner.command.conversation_id=currentId
+    device.send(encodeCommand(owner.command))
+  }catch(e){finish(e.message);return}
+  armWatchdog(owner)
+  if(owner.kind==='text'){
+    const {text,image_url}=owner.command
+    owner.user=text+(image_url?'\n[附图片链接]':'')
+    $('prompt').value=''
+    attached=null
+    toggleImage(false)
+    renderFiletag()
+    autoSize()
+    stickBottom=true
+    beginTurn(owner.user)
+    phase('等待设备回复…')
+  }else if(owner.kind==='start'){
+    stickBottom=true
+    phase('正在建立语音会话…')
+  }
+}
+
+function startPlayback(owner){
+  if(owner.playback||owner.muted)return
+  owner.playback=true
+  if(!activeTurn)beginTurn(owner.user)
+  activeTurn.button=addAssistantActions(activeTurn.sec,activeTurn.msg)
+  speaker.attach(activeTurn.button)
+  phase('')
+  updateAction()
+  if(document.activeElement===document.body)$('prompt').focus({preventScroll:true})
+  if(stickBottom)scrollBottom()
 }
 
 function onDeviceEvent(event){
-  armWatchdog()
+  const owner=turns.active
+  armWatchdog(owner)
   if(event instanceof ArrayBuffer){
-    if(turn.kind==='text')throw Error('文字请求意外收到音频')
-    speaker.play(event,turn.rate)
-    if(++turn.frames===1||turn.frames%50===0)trace('播放 '+turn.frames+' 帧 · '+turn.rate+' Hz')
+    // A binary frame has no turn ID. Only accept it in a live output stream.
+    if(owner.muted||!owner.playback||!owner.rate||owner.error)return
+    speaker.play(event,owner.rate)
+    if(++owner.frames===1||owner.frames%50===0)trace('播放 '+owner.frames+' 帧 · '+owner.rate+' Hz')
     return
   }
   if(event.type!=='delta')trace(JSON.stringify(event).slice(0,300))
   switch(event.type){
     case 'state':
-      if(event.state==='listening'&&turn.kind==='start'&&!turn.listening){
-        turn.listening=true
-        beginCapture(turn)
+      if(event.state==='listening'&&owner.kind==='start'&&!owner.listening){
+        owner.listening=true
+        beginCapture(owner)
       }else if(event.state==='thinking'){
         stopCapture(false)
-        if(turn.kind==='start'&&!activeTurn)beginTurn(turn.user)
+        if(owner.kind==='start'&&!activeTurn)beginTurn(owner.user)
         updateAction()
-        phase('设备正在等待 AI 回复…')
+        if(!owner.playback)phase('设备正在等待 AI 回复…')
       }else if(event.state==='speaking'){
-        turn.rate=Number(event.sample_rate)
-        phase('正在播放设备回传的语音…')
+        owner.rate=Number(event.sample_rate)
+        startPlayback(owner)
       }else if(event.state==='idle'){
-        const next=turn.remaining&&!turn.error&&turn.remaining.next().value
+        const next=owner.remaining&&!owner.error&&owner.remaining.next().value
         if(next)device.send(encodeCommand({type:'speak',text:next}))
-        else finish(turn.error)
+        else finish(owner.error)
       }
       break
     case 'partial':
       phase('正在听：'+(event.text||''))
       break
     case 'transcript':
-      // Segmented ASR can send more than one transcript while the microphone
-      // is running. The device sends the combined result before "thinking".
-      if(turn.kind==='start'&&!activeTurn){
-        turn.user=String(event.text||'')
-        phase('识别结果：'+turn.user)
+      if(owner.kind==='start'&&!activeTurn){
+        owner.user=String(event.text||'')
+        phase('识别结果：'+owner.user)
       }
       break
     case 'delta':
-      if(turn.kind==='start'&&!activeTurn)beginTurn(turn.user)
+      if(owner.kind==='start'&&!activeTurn)beginTurn(owner.user)
       updateTurn(event.text)
       break
     case 'assistant':
-      if(turn.kind==='start'&&!activeTurn)beginTurn(turn.user)
+      if(owner.kind==='start'&&!activeTurn)beginTurn(owner.user)
       if(event.text&&!activeTurn?.msg.content)updateTurn(event.text)
       if(event.conversation_id){
         const cid=String(event.conversation_id)
         if(!/^[A-Za-z0-9_-]{1,63}$/.test(cid))throw Error('设备返回的会话标识无效')
         currentId=cid
-        currentProvider=turn.provider
-        if(!currentKey)$('roomLabel').textContent=turn.user.slice(0,28)
+        currentProvider=owner.provider
+        if(!currentKey)$('roomLabel').textContent=owner.user.slice(0,28)
       }
-      turn.confirmed=true
+      owner.confirmed=true
+      if(owner.command.tts)startPlayback(owner)
       break
     case 'error':
       stopCapture(false)
-      turn.error=event.message||'设备处理失败'
-      phase(turn.error)
+      owner.error=event.message||'设备处理失败'
+      if(!owner.muted)phase(owner.error)
       break
   }
 }
 
-async function finish(error=''){
-  const completed=turn
+function finish(error=''){
+  const completed=turns.active
   if(!completed)return
   clearTimeout(completed.watchdog)
   stopCapture(false)
-  turn=null
   const answer=activeTurn?.msg.content
-  if(!error&&completed.kind==='speak'&&!completed.frames)error='设备未返回音频'
-  if(!error&&completed.kind!=='speak'&&(!completed.confirmed||!answer))error='设备未返回完整回复'
-  if(error||!speaker.sources.size)speaker.stop()
+  if(!completed.muted){
+    if(!error&&completed.kind==='speak'&&!completed.frames)error='设备未返回音频'
+    if(!error&&completed.kind!=='speak'&&(!completed.confirmed||!answer))error='设备未返回完整回复'
+    if(error)speaker.stop()
+    else speaker.finish()
+  }
   if(error)notice(error)
-  finishTurn(error)
-  phase('')
-  updateAction()
-  // A TTS failure can follow a confirmed, complete text response.
+  finishTurn(completed.confirmed?'':error)
+  // History is independent of device availability and must never hold up the
+  // next request. Only persist text confirmed by an assistant event.
   if(configuredUrl&&completed.confirmed&&completed.user&&answer&&currentId)
-    await saveHistory(completed.provider,completed.user,answer)
-  busy=false
+    saveHistory(completed.provider,currentId,completed.user,answer)
+  const next=turns.idle()
+  phase(next?.pendingPermission?'等待浏览器麦克风权限…':'')
+  if(next)dispatch(next)
   updateAction()
-  $('prompt').focus()
+  if(!turns.active&&document.activeElement===document.body)$('prompt').focus({preventScroll:true})
 }
 
-async function cancel(){
-  if(turn?.pendingPermission){finish('已取消语音输入');return}
-  // Closing the socket also releases the device's ownership of this turn.
-  await device.close('本次请求已取消')
+function cancel(){
+  if(turns.queued){dropQueued();return}
+  if(turns.active?.pendingPermission){finish('已取消语音输入');return}
+  device.close('本次请求已取消')
   device.connect()
 }
 
 function actionClick(){
-  if(turn?.capture){
+  if(turns.active?.capture){
     try{
       stopCapture(true)
       device.send(encodeCommand({type:'stop'}))
-      armWatchdog()
+      armWatchdog(turns.active)
       phase('正在等待语音识别结果…')
       updateAction()
     }catch(e){device.close(e.message)}
-  }else if(turn)cancel()
-  else if(speaker.sources.size){speaker.stop();updateAction()}
+  }else if(turns.inputBusy)cancel()
   else if($('prompt').value.trim()||attached||!$('imageUrl').hidden)sendMessage()
   else request({type:'start',conversation_id:currentId})
 }
@@ -877,7 +1097,7 @@ function sendMessage(){
   let text=$('prompt').value.trim()
   if(attached)text=(text?text+'\n\n':'')+'[附件 '+attached.name+']\n'+attached.text
   if(!text){notice('请输入消息');return}
-  const command={type:'text',text,conversation_id:currentId,tts:false}
+  const command={type:'text',text,conversation_id:currentId}
   if(!$('imageUrl').hidden){
     const value=$('imageUrl').value.trim()
     if(!device.info?.image||!validImageLink(value)){
@@ -886,12 +1106,7 @@ function sendMessage(){
     }
     command.image_url=value
   }
-  if(!request(command))return
-  $('prompt').value=''
-  attached=null
-  toggleImage(false)
-  renderFiletag()
-  autoSize()
+  request(command)
 }
 
 function toggleImage(show){
@@ -939,7 +1154,7 @@ async function init(){
   device.connect()
   if(configuredUrl){
     await loadConversations()
-    if(!busy&&!messages.length&&conversations.some(c=>c.id===last))await selectConversation(last)
+    if(!turns.active&&!messages.length&&conversations.some(c=>c.id===last))await selectConversation(last)
   }
 }
 $('state').onclick=()=>device.connect()
@@ -947,17 +1162,18 @@ $('imageBtn').onclick=()=>{toggleImage($('imageUrl').hidden);updateAction()}
 $('scroll').addEventListener('scroll',()=>{
   const sc=$('scroll')
   stickBottom=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<120
-  if(sc.scrollTop<140&&hasMore&&!loadingOlder&&!busy)loadOlder()
+  if(sc.scrollTop<140&&hasMore&&!loadingOlder&&!turns.active)loadOlder()
 },{passive:true})
 $('prompt').addEventListener('input',()=>{autoSize();updateAction()})
 $('prompt').addEventListener('keydown',event=>{
   if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
     event.preventDefault()
-    if(!busy&&$('latestBtn').hidden)sendMessage()
+    if(!turns.inputBusy&&$('latestBtn').hidden)sendMessage()
   }
 })
 $('file').addEventListener('change',readFile)
-window.addEventListener('pagehide',()=>{stopCapture(false);speaker.stop();device.close()})
+window.addEventListener('pagehide',()=>device.close('设备已断开'))
+window.addEventListener('pageshow',event=>{if(event.persisted)device.connect()})
 init()
 </script>
 </html>

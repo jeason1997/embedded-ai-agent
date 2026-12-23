@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -290,6 +291,8 @@ static bool poll_asr_nonblocking(voicegenie_client_t *client, asr_result_t *res)
 }
 
 
+/* Cached synthesis waits for EndTTS to look up the complete text. Turn it
+ * off in both sets of parameters so audio can arrive during generation. */
 static int build_text_tts_session_json(char *buf, size_t cap)
 {
     char uid[32];
@@ -301,15 +304,15 @@ static int build_text_tts_session_json(char *buf, size_t cap)
         "{\"business\":1,\"conversation_id\":\"\",\"request_type\":5,\"enable_text_reading\":true,"
         "\"interrupt_type\":0,\"query_mode\":2,"
         "\"chat\":{\"bot_id\":\"\",\"conversation_id\":\"\",\"question_id\":\"0\",\"message_id\":\"\","
-        "\"uid\":\"%s\",\"new_conversation\":true,\"extra\":{}},"
+        "\"uid\":\"%s\",\"new_conversation\":false,\"extra\":{}},"
         "\"tts\":{\"speaker\":\"%s\",\"audio_config\":{\"bit_rate\":32000,\"format\":\"ogg_opus\",\"sample_rate\":24000},"
-        "\"extra\":{\"cache_config\":{\"text_type\":1,\"use_cache\":true},\"network_level\":7,"
+        "\"extra\":{\"cache_config\":{\"text_type\":1,\"use_cache\":false},\"network_level\":7,"
         "\"post_process\":{\"pitch\":0,\"speech_rate\":1},\"music_ext_for_tts\":\"\"}},"
         "\"extra\":{\"enable_text_simple_report\":true,\"enable_section_report\":true,"
         "\"enable_card_simple_report\":true,\"enable_image_asr_ctx\":true,\"disable_markdown_filter\":true,"
         "\"enable_asr_audio_context\":false,\"is_server_error_retry\":false,\"uid\":\"%s\","
         "\"extra\":\"{\\\"post_process\\\":{\\\"pitch\\\":0,\\\"speech_rate\\\":1},"
-        "\\\"cache_config\\\":{\\\"text_type\\\":1,\\\"use_cache\\\":true},"
+        "\\\"cache_config\\\":{\\\"text_type\\\":1,\\\"use_cache\\\":false},"
         "\\\"music_ext_for_tts\\\":\\\"\\\",\\\"network_level\\\":7}\"}}",
         uid, DOUBAO_TTS_SPEAKER, uid);
     if (n < 0 || (size_t)n >= cap) {
@@ -356,7 +359,7 @@ static bool upload(const int16_t *pcm, size_t samples, void *ctx)
     return true;
 }
 
-static voicegenie_client_t *open_session(bool asr)
+static voicegenie_client_t *open_session(bool asr, const agent_synthesis_t *stream)
 {
     static const voicegenie_connect_params_t params = {
         .cookie = DOUBAO_COOKIE,
@@ -369,7 +372,9 @@ static voicegenie_client_t *open_session(bool asr)
     if (!json) return NULL;
     int len = asr ? build_asr_session_json(json, 2048) : build_text_tts_session_json(json, 2048);
     voicegenie_client_t *client = len > 0 ? vg_client_create() : NULL;
-    if (client && (vg_connect_with_retry(client, &params, 15000) != ESP_OK ||
+    if (client && ((asr ? vg_connect_with_retry(client, &params, 15000) :
+                          vg_connect(client, &params, 8000)) != ESP_OK ||
+                   (stream && stream->interrupted(stream->ctx)) ||
                    vg_start_session(client, json, 15000) != ESP_OK)) {
         vg_client_destroy(client);
         client = NULL;
@@ -388,7 +393,7 @@ static const char *recognize(agent_capture_fn capture, agent_delta_fn partial, v
                              char *transcript, size_t capacity)
 {
     transcript[0] = 0;
-    voicegenie_client_t *client = open_session(true);
+    voicegenie_client_t *client = open_session(true, NULL);
     if (!client) return "无法启动语音识别，请检查网络和语音服务配置";
     asr_result_t res = {
         .final_text = transcript, .final_cap = capacity, .partial = partial, .ctx = ctx,
@@ -426,55 +431,91 @@ static const char *recognize(agent_capture_fn capture, agent_delta_fn partial, v
 }
 
 typedef struct {
-    agent_pcm_fn play;
-    void *ctx;
-} output_t;
+    const agent_synthesis_t *stream;
+    voicegenie_client_t *client;
+    ogg_opus_decoder_t decoder;
+    int64_t last_audio;
+    unsigned chunks;
+    bool ended;
+} tts_session_t;
+
+static bool stopped(tts_session_t *s)
+{
+    return s->stream->interrupted(s->stream->ctx);
+}
 
 static int deliver(const int16_t *pcm, size_t samples, void *arg)
 {
-    output_t *out = arg;
-    return out->play(pcm, samples, out->ctx) ? 0 : -1;
+    tts_session_t *s = arg;
+    if (stopped(s) || !vg_keepalive(s->client) ||
+        !s->stream->play(pcm, samples, s->stream->ctx)) return -1;
+    s->last_audio = engine_now_ms();
+    return 0;
 }
 
-static const char *synthesize(const char *sentence, agent_pcm_fn play, void *ctx)
+static bool poll_audio(tts_session_t *s, int wait_ms)
 {
-    voicegenie_client_t *client = open_session(false);
-    if (!client) return "无法启动语音合成，请检查网络和语音服务配置";
-    ogg_opus_decoder_t decoder = {0};
-    if (ogg_opus_decoder_init(&decoder, AGENT_OUTPUT_HZ, 1) != OGG_OPUS_OK) {
-        close_session(client, false);
-        return "Opus 解码器初始化失败";
+    if (stopped(s) || engine_now_ms() - s->last_audio >= VOICE_TTS_TIMEOUT_MS) return false;
+    vg_wire_message_t msg;
+    esp_err_t err = vg_poll(s->client, wait_ms, &msg);
+    if (err == ESP_ERR_TIMEOUT) return true;
+    if (err != ESP_OK || msg.truncated || is_protocol_failure(&msg)) return false;
+    if (!strcmp(msg.event, "TTSResponse")) {
+        if (msg.status_code && msg.status_code != VG_STATUS_OK) return false;
+        if (msg.data_len && msg.data) {
+            s->last_audio = engine_now_ms();
+            if (!s->decoder.decoder &&
+                ogg_opus_decoder_init(&s->decoder, AGENT_OUTPUT_HZ, 1) != OGG_OPUS_OK) return false;
+            int status = ogg_opus_decoder_feed(&s->decoder, msg.data, msg.data_len, deliver, s);
+            if (status != OGG_OPUS_OK) {
+                if (!stopped(s)) ESP_LOGW(TAG, "Audio decode failed (%d)", status);
+                return false;
+            }
+        }
+    } else if (!strcmp(msg.event, "TTSEnded")) {
+        if (msg.status_code && msg.status_code != VG_STATUS_OK) return false;
+        s->ended = true;
     }
+    return true;
+}
+
+static bool send_text(const char *text, void *ctx)
+{
+    tts_session_t *s = ctx;
+    if (stopped(s) || s->ended) return false;
+    /* When the chat stream pauses, drain audio already produced by the
+     * service. Do not block the separate chat producer on audio playback. */
+    if (!text) return poll_audio(s, 40);
     cJSON *body = cJSON_CreateObject();
-    char *payload = body && cJSON_AddStringToObject(body, "text", sentence)
+    char *payload = body && cJSON_AddStringToObject(body, "text", text)
                       ? cJSON_PrintUnformatted(body) : NULL;
     cJSON_Delete(body);
-    bool sent = payload && vg_send_event(client, "BidirectionalTTS", payload) == ESP_OK &&
-                vg_send_event(client, "EndTTS", "{}") == ESP_OK;
+    bool ok = payload && vg_send_event(s->client, "BidirectionalTTS", payload) == ESP_OK;
     cJSON_free(payload);
-    output_t out = { .play = play, .ctx = ctx };
-    bool ended = false;
-    int64_t deadline = engine_now_ms() + VOICE_TTS_TIMEOUT_MS;
-    while (sent && engine_now_ms() < deadline) {
-        vg_wire_message_t msg;
-        esp_err_t err = vg_poll(client, 500, &msg);
-        if (err == ESP_ERR_TIMEOUT) continue;
-        if (err != ESP_OK || is_protocol_failure(&msg)) break;
-        if (strcmp(msg.event, "TTSResponse") == 0) {
-            if (msg.status_code && msg.status_code != VG_STATUS_OK) break;
-            if (msg.data && msg.data_len &&
-                ogg_opus_decoder_feed(&decoder, msg.data, msg.data_len, deliver, &out) != OGG_OPUS_OK) {
-                break;
-            }
-        } else if (strcmp(msg.event, "TTSEnded") == 0) {
-            ended = !msg.status_code || msg.status_code == VG_STATUS_OK;
-            break;
-        }
-    }
-    bool ok = ended && decoder.samples_output > 0;
-    ogg_opus_decoder_free(&decoder);
-    close_session(client, ended);
-    return ok ? NULL : "语音合成、解码或输出中断";
+    if (!ok) return false;
+    s->chunks++;
+    return s->chunks % 3 != 0 || poll_audio(s, 0);
+}
+
+static const char *synthesize(const agent_synthesis_t *stream)
+{
+    tts_session_t s = { .stream = stream };
+    if (stopped(&s)) return NULL;
+    s.client = open_session(false, stream);
+    if (!s.client) return "无法启动语音合成，请检查网络和语音服务配置";
+    s.last_audio = engine_now_ms();
+    bool ok = !stopped(&s) && stream->produce(send_text, &s, stream->ctx) &&
+              s.chunks && !s.ended && !stopped(&s) &&
+              vg_send_event(s.client, "EndTTS", "{}") == ESP_OK;
+    while (ok && !s.ended) ok = poll_audio(&s, 120);
+    bool cancelled = stopped(&s);
+    ok = ok && s.ended && ogg_opus_decoder_complete(&s.decoder);
+    ESP_LOGI(TAG, "chunks=%u samples=%u ended=%d interrupted=%d heap=%u",
+           s.chunks, (unsigned)s.decoder.samples_output, s.ended, cancelled,
+           (unsigned)esp_get_free_heap_size());
+    ogg_opus_decoder_free(&s.decoder);
+    close_session(s.client, s.ended);
+    return ok || cancelled ? NULL : "语音合成、解码或输出中断";
 }
 
 static bool configured(void)

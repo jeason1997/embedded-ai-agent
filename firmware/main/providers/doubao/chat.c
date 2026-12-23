@@ -25,16 +25,10 @@ static const doubao_params_t s_params = {
     .user_agent = DOUBAO_USER_AGENT,
 };
 
-/* Chat scratch is allocated only while a text turn is running. Keeping it off
- * .bss leaves ~24 KiB more heap for the sequential voicegenie TLS sessions. */
-typedef struct {
-    char escaped[3072];
-    char inner[3200];
-    char inner_esc[6300];
-    char body[7200];
-    char path[2048];
-    char url[2300];
-} chat_scratch_t;
+/* The inner JSON and the signed URL never need to coexist. */
+#define WORK_CAP 3200
+#define BODY_CAP 7200
+#define ORIGIN "https://www.doubao.com"
 
 static uint64_t now_ms(void) {
     struct timeval tv;
@@ -79,27 +73,36 @@ static void gen_uuid(char out[37]) {
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
-static int build_body(chat_scratch_t *w, const char *text, const char *cid) {
+static int build_body(char *body, char *inner, const char *text, const char *cid) {
     bool need_create = (cid == NULL || cid[0] == 0 || strcmp(cid, "0") == 0);
-    if (json_escape(text, w->escaped, sizeof(w->escaped)) < 0) return -1;
-    int n = snprintf(w->inner, sizeof(w->inner), "{\"text\":\"%s\"}", w->escaped);
-    if (n < 0 || (size_t)n >= sizeof(w->inner)) return -1;
-    if (json_escape(w->inner, w->inner_esc, sizeof(w->inner_esc)) < 0) return -1;
+    const char prefix[] = "{\"text\":\"";
+    const char suffix[] = "\"}";
+    size_t offset = sizeof(prefix) - 1;
+    memcpy(inner, prefix, offset);
+    int len = json_escape(text, inner + offset, WORK_CAP - offset - (sizeof(suffix) - 1));
+    if (len < 0) return -1;
+    memcpy(inner + offset + len, suffix, sizeof(suffix));
     char uuid[37], local_id[40];
     gen_uuid(uuid);
     uint32_t r1 = esp_random() % 100000000u;
     uint32_t r2 = esp_random() % 100000000u;
     snprintf(local_id, sizeof(local_id), "local_%08u%08u", (unsigned)r1, (unsigned)r2);
-    n = snprintf(w->body, sizeof(w->body),
+    int n = snprintf(body, BODY_CAP,
         "{\"bot_id\":\"7338286299411103781\","
         "\"completion_option\":{\"is_regen\":false,\"with_suggest\":false,\"need_create_conversation\":%s,"
         "\"launch_stage\":1,\"use_auto_cot\":false,\"use_deep_think\":false},"
         "\"conversation_id\":\"%s\",\"local_conversation_id\":\"%s\",\"local_message_id\":\"%s\","
-        "\"messages\":[{\"content\":\"%s\",\"content_type\":2001,\"attachments\":[],\"references\":[]}],"
-        "\"ext\":{\"fp\":\"%s\"}}",
-        need_create ? "true" : "false", need_create ? "0" : cid, local_id, uuid, w->inner_esc, DOUBAO_FP);
-    if (n < 0 || (size_t)n >= sizeof(w->body)) return -1;
-    return n;
+        "\"messages\":[{\"content\":\"",
+        need_create ? "true" : "false", need_create ? "0" : cid, local_id, uuid);
+    if (n < 0 || n >= BODY_CAP) return -1;
+    len = json_escape(inner, body + n, BODY_CAP - n);
+    if (len < 0) return -1;
+    n += len;
+    int tail = snprintf(body + n, BODY_CAP - n,
+        "\",\"content_type\":2001,\"attachments\":[],\"references\":[]}],"
+        "\"ext\":{\"fp\":\"%s\"}}", DOUBAO_FP);
+    if (tail < 0 || tail >= BODY_CAP - n) return -1;
+    return n + tail;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -135,6 +138,7 @@ static void process_sse_line(const char *line) {
 
     cJSON *outer = cJSON_Parse(line);
     if (!outer) return;
+    cJSON *delta = NULL;
     cJSON *jet = cJSON_GetObjectItem(outer, "event_type");
     int event_type = (jet && cJSON_IsNumber(jet)) ? jet->valueint : -1;
     cJSON *jed = cJSON_GetObjectItem(outer, "event_data");
@@ -186,10 +190,7 @@ static void process_sse_line(const char *line) {
                 const char *text = (jtext && cJSON_IsString(jtext)) ? jtext->valuestring : "";
                 /* 2008 with no reasoning_content is treated as thinking, not answer */
                 if ((ct == 10000 || ct == 2001 || ct == 2071) && text && text[0]) {
-                    s_sse.answer_chars += (int)strlen(text);
-                    if (!s_sse.delta_failed && !s_sse.delta_cb(text, s_sse.delta_ctx)) {
-                        s_sse.delta_failed = true;
-                    }
+                    delta = cJSON_DetachItemViaPointer(content, jtext);
                 }
             }
             if (content_owned) cJSON_Delete(content);
@@ -197,6 +198,14 @@ static void process_sse_line(const char *line) {
     }
     if (inner_owned) cJSON_Delete(inner);
     cJSON_Delete(outer);
+    /* The callback may start a second TLS session. Only retain the text node. */
+    if (delta) {
+        s_sse.answer_chars += (int)strlen(delta->valuestring);
+        if (!s_sse.delta_failed && !s_sse.delta_cb(delta->valuestring, s_sse.delta_ctx)) {
+            s_sse.delta_failed = true;
+        }
+        cJSON_Delete(delta);
+    }
 }
 
 static void sse_feed(const char *data, int len) {
@@ -218,6 +227,19 @@ static void sse_feed(const char *data, int len) {
 }
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt) {
+    char **body = evt->user_data;
+    if (evt->event_id == HTTP_EVENT_HEADERS_SENT) {
+        s_sse.delta_cb(NULL, s_sse.delta_ctx);
+    }
+    if ((evt->event_id == HTTP_EVENT_ON_HEADER || evt->event_id == HTTP_EVENT_ON_DATA)
+            && body && *body) {
+        /* HEADERS_SENT precedes the POST payload. The first response header
+         * comes after it. This client cannot follow redirects or retry auth. */
+        esp_http_client_set_post_field(evt->client, NULL, 0);
+        esp_http_client_delete_header(evt->client, "Cookie");
+        free(*body);
+        *body = NULL;
+    }
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
         sse_feed((const char *)evt->data, evt->data_len);
     }
@@ -233,22 +255,26 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
     s_sse.delta_cb = emit;
     s_sse.delta_ctx = ctx;
     bool ok = false;
-    chat_scratch_t *w = calloc(1, sizeof(*w));
-    if (!w) {
+    char *body = malloc(BODY_CAP);
+    char *work = malloc(WORK_CAP);
+    if (!body || !work) {
         printf("[error] no memory for chat scratch\n");
         goto done;
     }
-    if (build_body(w, prompt->text, prompt->conversation_id) < 0) {
+    int body_len = build_body(body, work, prompt->text, prompt->conversation_id);
+    if (body_len < 0) {
         printf("[error] 输入内容过长或 JSON 编码失败\n");
         goto done;
     }
-    uint64_t tms = now_ms();
-    int plen = doubao_build_path(&s_params, w->body, tms, w->path, sizeof(w->path));
+    char *compact = realloc(body, (size_t)body_len + 1);
+    if (compact) body = compact;
+    size_t base = sizeof(ORIGIN) - 1;
+    memcpy(work, ORIGIN, base);
+    int plen = doubao_build_path(&s_params, body, now_ms(), work + base, WORK_CAP - base);
     if (plen < 0) {
         printf("[error] URL/a_bogus 生成失败\n");
         goto done;
     }
-    snprintf(w->url, sizeof(w->url), "https://www.doubao.com%s", w->path);
     char trace[160];
     uint32_t r1 = esp_random(), r2 = esp_random(), r3 = esp_random(), r4 = esp_random();
     snprintf(trace, sizeof(trace),
@@ -257,30 +283,38 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
 
     esp_http_client_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.url = w->url;
+    cfg.url = work;
     cfg.method = HTTP_METHOD_POST;
     cfg.timeout_ms = 60000;
-    cfg.buffer_size = 8192;
-    cfg.buffer_size_tx = 8192;
+    cfg.buffer_size = 2048; /* sse_feed reassembles lines across reads. */
+    /* Include the complete request line and Cookie. The fixed headers,
+     * framing and X-Flow-Trace fit in the remaining 512 bytes. */
+    cfg.buffer_size_tx = plen + strlen(DOUBAO_COOKIE) + strlen(DOUBAO_USER_AGENT) + 512;
+    cfg.user_data = &body;
     cfg.event_handler = http_event_handler;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.disable_auto_redirect = true;
+    cfg.max_authorization_retries = -1;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    free(work); /* esp_http_client_init has copied the URL components. */
+    work = NULL;
     if (!client) {
         printf("[error] esp_http_client_init failed\n");
         goto done;
     }
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_header(client, "Accept", "text/event-stream");
-    esp_http_client_set_header(client, "agw-js-conv", "str");
-    esp_http_client_set_header(client, "Cookie", DOUBAO_COOKIE);
-    esp_http_client_set_header(client, "Origin", "https://www.doubao.com");
-    esp_http_client_set_header(client, "Referer", "https://www.doubao.com/chat/");
-    esp_http_client_set_header(client, "User-Agent", DOUBAO_USER_AGENT);
-    esp_http_client_set_header(client, "X-Flow-Trace", trace);
-    esp_http_client_set_post_field(client, w->body, (int)strlen(w->body));
-
+    if (esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK ||
+        esp_http_client_set_header(client, "Accept", "text/event-stream") != ESP_OK ||
+        esp_http_client_set_header(client, "agw-js-conv", "str") != ESP_OK ||
+        esp_http_client_set_header(client, "Cookie", DOUBAO_COOKIE) != ESP_OK ||
+        esp_http_client_set_header(client, "Origin", ORIGIN) != ESP_OK ||
+        esp_http_client_set_header(client, "Referer", ORIGIN "/chat/") != ESP_OK ||
+        esp_http_client_set_header(client, "User-Agent", DOUBAO_USER_AGENT) != ESP_OK ||
+        esp_http_client_set_header(client, "X-Flow-Trace", trace) != ESP_OK ||
+        esp_http_client_set_post_field(client, body, body_len) != ESP_OK) {
+        esp_http_client_cleanup(client);
+        goto done;
+    }
 
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
@@ -298,7 +332,8 @@ static bool chat(const agent_prompt_t *prompt, char out_id[AGENT_ID_SIZE],
              s_sse.conversation_id : prompt->conversation_id);
     ok = true;
 done:
-    free(w);
+    free(work);
+    free(body);
     return ok;
 }
 

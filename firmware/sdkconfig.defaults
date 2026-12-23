@@ -12,10 +12,12 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=4096
 # voicegenie upgrade request carries the full Doubao Cookie header
 CONFIG_WS_BUFFER_SIZE=8192
 CONFIG_WS_DYNAMIC_BUFFER=y
-# Default lwIP buffers are only 5760 B. A browser streaming 16 kHz PCM plus
-# TLS/WSS control traffic needs a larger window to avoid delayed-ACK stalls.
-CONFIG_LWIP_TCP_WND_DEFAULT=32768
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+# Reserve enough space for microphone upload and TLS, but bound unacked
+# frames: even a short TCP write can occupy an entire MSS on ESP-IDF.
+# Free Wi-Fi RX buffers promptly even if pacing TTS holds unread TLS data.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8640
 CONFIG_FREERTOS_HZ=1000
 # libopus + libogg + TLS/WebSocket no longer fit the default 1 MiB app slot
 CONFIG_PARTITION_TABLE_CUSTOM=y

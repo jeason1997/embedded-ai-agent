@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "sentences.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -57,9 +58,15 @@ typedef struct {
     const agent_t *agent;
     const agent_frontend_t *frontend;
     const agent_spool_t *spool;
-    size_t bytes;
+    const char *manual;
+    atomic_size_t bytes;
+    atomic_bool finished;
+    atomic_bool aborted;
+    bool background;
     const char *error;
-    bool speaking;
+    /* Owned by the audio consumer until join. */
+    const char *speech_error;
+    bool delivered;
 } turn_t;
 
 static bool event(turn_t *t, agent_event_t kind, const char *value)
@@ -79,56 +86,108 @@ static bool partial(const char *text, void *ctx)
     return event(ctx, AGENT_PARTIAL, text);
 }
 
-static bool delta(const char *text, void *ctx)
+static bool interrupted(void *ctx)
 {
     turn_t *t = ctx;
-    if (!event(t, AGENT_DELTA, text)) return false;
-    size_t len = strlen(text);
-    if (t->spool && !t->spool->append(text, len)) {
-        t->error = "写入语音缓存失败";
-        return false;
-    }
-    t->bytes += len;
+    return atomic_load(&t->aborted) || (t->frontend->interrupted &&
+           t->frontend->interrupted(t->frontend->ctx));
+}
+
+static bool play(const int16_t *samples, size_t count, void *ctx)
+{
+    turn_t *t = ctx;
+    if (interrupted(t) || !t->frontend->play(samples, count, t->frontend->ctx)) return false;
+    t->delivered = true;
     return true;
 }
 
-static bool speak(const char *sentence, void *ctx)
+/* Feed a single synthesis session, with the same UTF-8 and formatting
+ * rules for a manual read-aloud and a concurrent chat response. */
+static bool produce(agent_delta_fn write, void *writer, void *ctx)
 {
     turn_t *t = ctx;
-    if (!t->speaking && !event(t, AGENT_SPEAKING, NULL)) return false;
-    t->speaking = true;
-    t->error = t->agent->speech->synthesize(sentence, t->frontend->play, t->frontend->ctx);
-    return !t->error;
+    sentences_t st = { .speak = write, .ctx = writer };
+    if (t->manual) {
+        return sentences_append(&st, t->manual) && sentences_finish(&st);
+    }
+    size_t off = 0;
+    char chunk[193];
+    while (!interrupted(t)) {
+        bool finished = atomic_load(&t->finished);
+        size_t n = atomic_load(&t->bytes) - off;
+        if (!n) {
+            if (finished) return sentences_finish(&st);
+            if (!write(NULL, writer)) return false;
+            continue;
+        }
+        if (n >= sizeof(chunk)) n = sizeof(chunk) - 1;
+        if (!t->spool->read(off, chunk, n)) return false;
+        n = utf8_complete_prefix(chunk, n);
+        if (!n) return false;
+        chunk[n] = 0;
+        if (!sentences_append(&st, chunk)) return false;
+        off += n;
+    }
+    return false;
 }
 
-/* Read bounded UTF-8 chunks only after chat has released its connection. */
-static bool playback(turn_t *t, const char *text)
+static void playback(void *ctx)
 {
-    sentences_t st = { .speak = speak, .ctx = t };
-    if (text) {
-        if (!sentences_append(&st, text)) return false;
-    } else {
-        char chunk[193];
-        for (size_t off = 0; off < t->bytes;) {
-            size_t n = t->bytes - off;
-            if (n >= sizeof(chunk)) n = sizeof(chunk) - 1;
-            if (!t->spool->read(off, chunk, n)) {
-                t->error = "读取语音缓存失败";
-                return false;
-            }
-            n = utf8_complete_prefix(chunk, n);
-            if (!n) return false;
-            chunk[n] = 0;
-            if (!sentences_append(&st, chunk)) return false;
-            off += n;
+    turn_t *t = ctx;
+    if (interrupted(t)) return;
+    if (t->manual && !event(t, AGENT_SPEAKING, NULL)) {
+        t->speech_error = "音频输出已断开";
+        return;
+    }
+    agent_synthesis_t stream = {
+        .produce = produce, .interrupted = interrupted, .play = play, .ctx = t,
+    };
+    t->speech_error = t->agent->speech->synthesize(&stream);
+}
+
+static void start_speech(turn_t *t)
+{
+    const agent_executor_t *executor = t->agent->executor;
+    if (!t->background && executor && executor->start && executor->join) {
+        t->background = executor->start(playback, t);
+    }
+}
+
+static bool delta(const char *text, void *ctx)
+{
+    turn_t *t = ctx;
+    bool speak = t->spool && !interrupted(t);
+    /* A chat transport may notify us once its own connection is established.
+     * Overlap speech setup with the model's time to first token. */
+    if (!text) {
+        if (speak) start_speech(t);
+        return true;
+    }
+    if (!*text) return true;
+    if (!event(t, AGENT_DELTA, text)) return false;
+    size_t len = strlen(text);
+    if (speak) {
+        if (!t->spool->append(text, len)) {
+            t->error = "写入语音缓存失败";
+            return false;
+        }
+        if (!atomic_load(&t->bytes)) {
+            if (!event(t, AGENT_SPEAKING, NULL)) return false;
+            start_speech(t);
         }
     }
-    return sentences_finish(&st) && t->speaking;
+    /* The consumer cannot send PCM before the format event and append. */
+    atomic_fetch_add(&t->bytes, len);
+    return true;
 }
 
 static bool run(turn_t *t, const agent_request_t *r, char *id)
 {
-    if (r->action == AGENT_SPEAK) return playback(t, r->prompt.text);
+    if (r->action == AGENT_SPEAK) {
+        t->manual = r->prompt.text;
+        playback(t);
+        return !t->speech_error || interrupted(t);
+    }
     agent_prompt_t p = r->prompt;
     if (!p.conversation_id) p.conversation_id = "";
     char *utterance = NULL;
@@ -158,10 +217,19 @@ static bool run(turn_t *t, const agent_request_t *r, char *id)
     char received[AGENT_ID_SIZE] = "";
     if (ok) ok = t->agent->chat->chat(&p, received, delta, t);
     free(utterance);
-    if (!ok || !t->bytes || !agent_valid_id(received)) return false;
-    strcpy(id, received);
-    if (!event(t, AGENT_ASSISTANT, id)) return false;
-    return !r->tts || playback(t, NULL);
+    ok = ok && atomic_load(&t->bytes) && agent_valid_id(received);
+    if (ok) {
+        strcpy(id, received);
+        ok = event(t, AGENT_ASSISTANT, id);
+    }
+    if (!ok) atomic_store(&t->aborted, true);
+    atomic_store(&t->finished, true);
+    if (t->background) t->agent->executor->join();
+    if (!ok || !r->tts || interrupted(t)) return ok;
+    /* A failed overlapping TLS setup can be retried after freeing chat
+     * resources. Never replay speech once even one PCM frame was delivered. */
+    if (!t->background || (t->speech_error && !t->delivered)) playback(t);
+    return !t->speech_error || interrupted(t);
 }
 
 bool agent_run(const agent_t *a, const agent_request_t *r, const agent_frontend_t *f,
@@ -174,7 +242,9 @@ bool agent_run(const agent_t *a, const agent_request_t *r, const agent_frontend_
         t.spool = r->tts ? a->spool : NULL;
         if (run(&t, r, out_id)) return true;
     }
-    if (f && f->event) event(&t, AGENT_ERROR, t.error ? t.error :
-        (t.speaking || (r && r->action == AGENT_SPEAK) ? "语音播放失败" : "对话失败，请检查网络和服务配置"));
+    if (f && f->event) {
+        const char *error = t.error ? t.error : t.speech_error;
+        event(&t, AGENT_ERROR, error ? error : "对话失败，请检查网络和服务配置");
+    }
     return false;
 }

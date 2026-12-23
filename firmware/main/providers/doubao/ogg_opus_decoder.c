@@ -96,10 +96,16 @@ void ogg_opus_decoder_free(ogg_opus_decoder_t *dec)
     memset(dec, 0, sizeof(*dec));
 }
 
+bool ogg_opus_decoder_complete(const ogg_opus_decoder_t *dec)
+{
+    return dec && dec->decoder && dec->samples_output && dec->packet_index > 2 &&
+           !dec->ogg_len && !dec->packet_len && !dec->skip_remaining;
+}
+
 static int decode_packet(ogg_opus_decoder_t *dec, const uint8_t *packet, size_t bytes,
                          ogg_opus_pcm_cb_t cb, void *ctx)
 {
-    int max_samples = (int)(dec->pcm_capacity / (size_t)dec->channels);
+    int max_samples = (int)dec->pcm_capacity;  /* opus_decode expects samples per channel */
     int frames = opus_decode((OpusDecoder *)dec->decoder, packet, (opus_int32)bytes,
                              dec->pcm, max_samples, 0);
     if (frames < 0) {
@@ -166,7 +172,20 @@ static int process_page(ogg_opus_decoder_t *dec, ogg_opus_pcm_cb_t cb, void *ctx
     if (memcmp(page, "OggS", 4) != 0 || page[4] != 0) {
         return OGG_OPUS_ERR_OGG;
     }
-    if (!dec->have_serial) {
+    /* A single synthesis session can deliver chained Ogg streams. Reset
+     * codec prediction and pre-skip only on a new logical stream, never at
+     * a network chunk boundary. Keep allocations and cumulative counters. */
+    if (dec->have_serial && (page[5] & 0x02u)) {
+        if ((page[5] & 0x01u) || dec->packet_len || dec->packet_index < 2 ||
+            dec->ogg_len - header_len < 19 || memcmp(page + header_len, "OpusHead", 8)) {
+            return OGG_OPUS_ERR_HEADER;
+        }
+        if (opus_decoder_ctl((OpusDecoder *)dec->decoder, OPUS_RESET_STATE) != OPUS_OK) {
+            return OGG_OPUS_ERR_DECODE;
+        }
+        dec->packet_index = 0;
+        dec->serial = serial;
+    } else if (!dec->have_serial) {
         dec->serial = serial;
         dec->have_serial = 1;
     } else if (serial != dec->serial) {

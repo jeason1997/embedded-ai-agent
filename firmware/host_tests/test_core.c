@@ -21,9 +21,9 @@ static bool unexpected_event(agent_event_t kind, const char *value, void *ctx)
     abort();
 }
 
-static const char *unexpected_tts(const char *text, agent_pcm_fn play, void *ctx)
+static const char *unexpected_tts(const agent_synthesis_t *stream)
 {
-    (void)text; (void)play; (void)ctx;
+    (void)stream;
     abort();
 }
 

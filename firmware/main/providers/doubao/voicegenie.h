@@ -44,10 +44,16 @@ esp_err_t vg_send_event(voicegenie_client_t *client, const char *event, const ch
 /* TaskRequest carrying a raw PCM frame in protobuf field 7. */
 esp_err_t vg_send_task_request(voicegenie_client_t *client, const uint8_t *pcm, size_t len);
 
+/* Safe during synchronous playback. Only writes to the transport, never
+ * reuses the receive buffer. A false return means the connection failed. */
+bool vg_keepalive(voicegenie_client_t *client);
+
 /*
  * Receive and decode the next WebSocketResponse. Returns ESP_ERR_TIMEOUT when
- * no complete message arrived before timeout_ms. Pointers in `out` reference
- * the client-owned receive buffer and are invalidated by the next call.
+ * no event or audio chunk is available. Large TTSResponse audio is delivered
+ * in order across successive polls; feed each data span to the same decoder.
+ * Pointers in out are valid until the next poll. A timeout never discards
+ * pending frame data.
  */
 esp_err_t vg_poll(voicegenie_client_t *client, int timeout_ms, vg_wire_message_t *out);
 

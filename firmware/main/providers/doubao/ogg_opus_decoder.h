@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -16,7 +17,7 @@ typedef int (*ogg_opus_pcm_cb_t)(const int16_t *pcm, size_t samples, void *ctx);
  */
 typedef struct {
     void *decoder;              /* OpusDecoder *, allocated by init */
-    int sample_rate;            /* requested PCM output rate (24000) */
+    int sample_rate;            /* requested PCM output rate */
     int channels;               /* only 1 is used by Doubao TTS */
     uint8_t *ogg_buf;           /* streaming page assembly buffer */
     size_t ogg_cap;
@@ -55,6 +56,9 @@ int ogg_opus_decoder_init(ogg_opus_decoder_t *dec, int sample_rate, int channels
  */
 int ogg_opus_decoder_feed(ogg_opus_decoder_t *dec, const uint8_t *data, size_t len,
                           ogg_opus_pcm_cb_t cb, void *ctx);
+
+/* Check at TTSEnded, even when the transport delivers a partial final page. */
+bool ogg_opus_decoder_complete(const ogg_opus_decoder_t *dec);
 
 void ogg_opus_decoder_free(ogg_opus_decoder_t *dec);
 

@@ -30,6 +30,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            printf("[wifi] signal=%d dBm channel=%u\n", (int)ap.rssi, (unsigned)ap.primary);
+        }
         printf("[wifi] got ip " IPSTR "\n", IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
@@ -52,6 +56,9 @@ static void wifi_init_sta(void) {
     wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    /* Voice needs little throughput. Use one 20 MHz channel to avoid
+     * overlapping the adjacent channel on crowded 2.4 GHz networks. */
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
     ESP_ERROR_CHECK(esp_wifi_start());
     puts("[wifi] connecting...");
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(30000));
@@ -158,7 +165,9 @@ static bool spool_append(const char *data, size_t len)
 
 static bool spool_read(size_t offset, char *data, size_t len)
 {
-    return offset <= s_spool_len && len <= s_spool_len - offset &&
+    /* The core publishes committed offsets atomically. Only the writer
+     * touches s_spool_len, so a concurrent read never races that counter. */
+    return offset <= s_spool->size && len <= s_spool->size - offset &&
            esp_partition_read(s_spool, offset, data, len) == ESP_OK;
 }
 

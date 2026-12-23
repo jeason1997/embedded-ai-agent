@@ -36,6 +36,12 @@ struct voicegenie_client {
     esp_transport_handle_t ws;
     uint8_t *rx;
     size_t rx_cap;
+    size_t pending;
+    size_t frame_left;
+    bool frame_fin;
+    bool streaming;
+    size_t audio_left;
+    vg_wire_message_t audio_header;
     uint8_t *tx;
     size_t tx_cap;
     char task_id[VG_WIRE_TASK_ID_MAX];
@@ -178,6 +184,10 @@ esp_err_t vg_connect(voicegenie_client_t *client, const voicegenie_connect_param
         return ESP_FAIL;
     }
     client->connected = true;
+    client->pending = 0;
+    client->frame_left = 0;
+    client->streaming = false;
+    client->audio_left = 0;
     /*
      * Audio is sent as small ~730-byte TLS records every 20 ms. With Nagle
      * enabled, the final short segment can wait for a delayed ACK and cap the
@@ -268,149 +278,130 @@ const char *vg_task_id(const voicegenie_client_t *client)
     return client ? client->task_id : "";
 }
 
-static esp_err_t recv_message(voicegenie_client_t *client, int timeout_ms, size_t *message_len)
+bool vg_keepalive(voicegenie_client_t *client)
 {
-    if (!client || !client->ws) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    int64_t deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
-    size_t out_len = 0;
-    bool have_message = false;
-    bool first_frame = true;
-    uint8_t drain[128];
-
-    while (!have_message) {
-        int64_t now = now_ms();
-        int remaining = timeout_ms > 0 ? (int)(deadline - now) : 0;
-        if (timeout_ms > 0 && remaining < 0) {
-            remaining = 0;
-        }
-        int ready = esp_transport_poll_read(client->ws, remaining);
-        if (ready == 0) {
-            return ESP_ERR_TIMEOUT;
-        }
-        if (ready < 0) {
-            return ESP_FAIL;
-        }
-
-        if (first_frame) {
-            out_len = 0;
-            first_frame = false;
-        }
-
-        int space = (int)(client->rx_cap - 1 - out_len);
-        uint8_t *dst = space > 0 ? client->rx + out_len : drain;
-        int want = space > 0 ? space : (int)sizeof(drain);
-        int got = esp_transport_read(client->ws, (char *)dst, want, 1000);
-        if (got < 0) {
-            return ESP_FAIL;
-        }
-        if (got == 0) {
-            /* A transport-level control frame was consumed internally. */
-            if (timeout_ms == 0) {
-                return ESP_ERR_TIMEOUT;
-            }
-            continue;
-        }
-        int frame_total = esp_transport_ws_get_read_payload_len(client->ws);
-        bool fin = esp_transport_ws_get_fin_flag(client->ws);
-        int opcode = (int)esp_transport_ws_get_read_opcode(client->ws);
-        if (space > 0) {
-            size_t keep = (size_t)got < (size_t)space ? (size_t)got : (size_t)space;
-            out_len += keep;
-        }
-        int frame_got = got;
-
-        /*
-         * TextTTS may return a complete short sentence as one TTSResponse
-         * (observed ~8.4 KiB Ogg in a single protobuf frame). Start small and
-         * grow only for the frame actually being received; remain bounded so
-         * a hostile/oversized frame degrades to a truncated drain rather than
-         * exhausting the C3 heap.
-         */
-        size_t projected = out_len + (size_t)(frame_total - frame_got);
-        if (projected + 1 > client->rx_cap && projected + 1 <= VG_RX_MAX_SIZE) {
-            size_t new_cap = projected + 1;
-            uint8_t *grown = realloc(client->rx, new_cap);
-            if (!grown) {
-                return ESP_ERR_NO_MEM;
-            }
-            client->rx = grown;
-            client->rx_cap = new_cap;
-        }
-
-        while (frame_got < frame_total) {
-            int remain = frame_total - frame_got;
-            space = (int)(client->rx_cap - 1 - out_len);
-            dst = space > 0 ? client->rx + out_len : drain;
-            want = space > 0 ? space : (int)sizeof(drain);
-            if (want > remain) {
-                want = remain;
-            }
-            int more = esp_transport_read(client->ws, (char *)dst, want, 1000);
-            /* A timeout mid-frame loses the transport's payload position.
-             * Abort the turn instead of looping or splicing the next frame. */
-            if (more <= 0) {
-                return ESP_FAIL;
-            }
-            if (space > 0) {
-                size_t keep = (size_t)more < (size_t)space ? (size_t)more : (size_t)space;
-                out_len += keep;
-            }
-            frame_got += more;
-        }
-        if (fin) {
-            have_message = true;
-        } else if (opcode == WS_TRANSPORT_OPCODES_PING || opcode == WS_TRANSPORT_OPCODES_CLOSE) {
-            continue;
-        }
-    }
-
-    client->rx[out_len] = '\0';
-    if (message_len) {
-        *message_len = out_len;
-    }
-    return ESP_OK;
+    if (!client || !client->connected) return false;
+    if (!client->task_id[0] || now_ms() - client->last_tx_ms < VG_PING_INTERVAL_MS) return true;
+    return vg_send_event(client, "Ping", "{}") == ESP_OK;
 }
 
+/* Look for an incomplete length-delimited field 8 at a protobuf field boundary.
+ * Decode its prefix with the normal wire decoder to validate the event type.
+ * The common case keeps one 4 KiB receive buffer even for minutes of audio. */
+static bool start_audio(voicegenie_client_t *client, vg_wire_message_t *out)
+{
+    const uint8_t *buf = client->rx;
+    size_t used = client->pending;
+    vg_wire_message_t prefix;
+    if (vg_wire_decode_response(buf, used, &prefix) != 0 || !prefix.truncated ||
+        strcmp(prefix.event, "TTSResponse") || prefix.data) return false;
+
+    for (size_t key = 0; key + 2 < used; ++key) {
+        if (buf[key] != ((8u << 3) | 2u)) continue;
+        size_t pos = key + 1;
+        uint64_t len = 0;
+        for (unsigned shift = 0; pos < used && shift <= 28; shift += 7) {
+            uint8_t b = buf[pos++];
+            len |= (uint64_t)(b & 0x7f) << shift;
+            if (b & 0x80) continue;
+            size_t available = used - pos;
+            if (!available || len <= available || len > UINT32_MAX) break;
+            /* A matching byte inside a string is not a field boundary. */
+            if (vg_wire_decode_response(buf, key, out) || out->truncated ||
+                strcmp(out->event, "TTSResponse")) break;
+            client->streaming = true;
+            client->audio_left = (size_t)len - available;
+            client->audio_header = *out;
+            /* Only the first span can borrow metadata from this buffer. */
+            client->audio_header.payload = NULL;
+            client->audio_header.payload_len = 0;
+            out->data = buf + pos;
+            out->data_len = available;
+            client->pending = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A poll can end between TLS records, between WS continuation frames or
+ * within field 8. Keep all three positions on the client, even for poll(0). */
 esp_err_t vg_poll(voicegenie_client_t *client, int timeout_ms, vg_wire_message_t *out)
 {
-    if (!client || !out) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    int64_t deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    if (!client || !out) return ESP_ERR_INVALID_ARG;
+    if (!client->ws || !client->connected) return ESP_ERR_INVALID_STATE;
+    int64_t deadline = now_ms() + timeout_ms;
     for (;;) {
-        int64_t now = now_ms();
-        if (client->connected && client->task_id[0] &&
-            now - client->last_tx_ms >= VG_PING_INTERVAL_MS) {
-            (void)vg_send_event(client, "Ping", "{}");
+        if (!vg_keepalive(client)) return ESP_FAIL;
+        int wait = timeout_ms > 0 ? (int)(deadline - now_ms()) : 0;
+        if (timeout_ms > 0 && wait <= 0) return ESP_ERR_TIMEOUT;
+        int ready = esp_transport_poll_read(client->ws, wait > 500 ? 500 : wait);
+        if (ready < 0) return ESP_FAIL;
+        if (!ready) {
+            if (timeout_ms <= 0) return ESP_ERR_TIMEOUT;
+            continue;
         }
-        int remaining = timeout_ms;
-        if (timeout_ms > 0) {
-            remaining = (int)(deadline - now);
-            if (remaining < 0) {
-                remaining = 0;
-            }
+
+        if (client->pending == client->rx_cap) {
+            /* ASR JSON and control messages still require contiguous storage. */
+            if (client->rx_cap >= VG_RX_MAX_SIZE) return ESP_ERR_INVALID_SIZE;
+            size_t cap = client->rx_cap * 2;
+            uint8_t *grown = realloc(client->rx, cap);
+            if (!grown) return ESP_ERR_NO_MEM;
+            client->rx = grown;
+            client->rx_cap = cap;
         }
-        int slice = timeout_ms == 0 ? 0 : (remaining > 500 ? 500 : remaining);
-        size_t message_len = 0;
-        esp_err_t err = recv_message(client, slice, &message_len);
-        if (err == ESP_OK) {
-            if (vg_wire_decode_response(client->rx, message_len, out) != 0) {
-                ESP_LOGW(TAG, "malformed voicegenie response ignored");
-                if (timeout_ms == 0) {
-                    return ESP_ERR_TIMEOUT;
-                }
-                continue;
+
+        size_t room = client->rx_cap - client->pending;
+        if (room > VG_RX_BUFFER_SIZE) room = VG_RX_BUFFER_SIZE;
+        int got = esp_transport_read(client->ws, (char *)client->rx + client->pending,
+                                     (int)room, 1000);
+        /* On a mid-frame read timeout IDF loses its payload position.
+         * A zero-length read between frames can instead be a control frame. */
+        if (got < 0 || (got == 0 && client->frame_left)) return ESP_FAIL;
+        if (!got) {
+            if (timeout_ms <= 0) return ESP_ERR_TIMEOUT;
+            continue;
+        }
+        if (!client->frame_left) {
+            int size = esp_transport_ws_get_read_payload_len(client->ws);
+            if (size < got) return ESP_ERR_INVALID_SIZE;
+            client->frame_left = (size_t)size;
+            client->frame_fin = esp_transport_ws_get_fin_flag(client->ws);
+        }
+        if ((size_t)got > client->frame_left) return ESP_ERR_INVALID_SIZE;
+        client->frame_left -= (size_t)got;
+        bool end = !client->frame_left && client->frame_fin;
+
+        if (client->streaming) {
+            /* Stop precisely at the audio boundary. The remaining fields
+             * are sequence/session/log metadata, not Ogg data. */
+            size_t n = (size_t)got;
+            if (n > client->audio_left) n = client->audio_left;
+            client->audio_left -= n;
+            if (end) {
+                client->streaming = false;
+                if (client->audio_left) return ESP_ERR_INVALID_SIZE;
             }
+            if (!n) continue;
+            *out = client->audio_header;
+            out->data = client->rx;
+            out->data_len = n;
             return ESP_OK;
         }
-        if (err != ESP_ERR_TIMEOUT) {
-            return err;
+
+        client->pending += (size_t)got;
+        if (!end) {
+            if (client->pending >= 1024 && start_audio(client, out)) return ESP_OK;
+            continue;
         }
-        if (timeout_ms == 0 || now_ms() >= deadline) {
-            return ESP_ERR_TIMEOUT;
+        size_t len = client->pending;
+        client->pending = 0;
+        if (vg_wire_decode_response(client->rx, len, out) != 0 || out->truncated) {
+            ESP_LOGW(TAG, "Malformed or truncated response (%u bytes)", (unsigned)len);
+            return ESP_ERR_INVALID_RESPONSE;
         }
+        return ESP_OK;
     }
 }
 

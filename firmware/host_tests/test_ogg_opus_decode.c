@@ -99,18 +99,38 @@ static int run_selftest(int out_rate)
         return 1;
     }
     g_total = 0;
-    for (size_t pos = 0; pos < used; pos += 37) {
-        size_t n = used - pos < 37 ? used - pos : 37;
-        ret = ogg_opus_decoder_feed(&dec, stream + pos, n, on_pcm, NULL);
-        if (ret != OGG_OPUS_OK) {
-            fprintf(stderr, "selftest feed failed: %d opus=%d\n", ret, dec.last_error);
-            ogg_opus_decoder_free(&dec);
-            return 1;
+    int ok = !ogg_opus_decoder_complete(&dec);
+    /* Consecutive tracks can reuse a serial or introduce a new one.
+     * Split the last page to exercise the TTSEnded completeness check. */
+    enum { TRACKS = 3 };
+    for (int track = 0; track < TRACKS; ++track) {
+        if (track == 2) {
+            for (size_t pos = 0; pos < used; pos += 28u + stream[pos + 27]) {
+                stream[pos + 14] ^= 1;
+            }
         }
+        size_t step = track == 0 ? 37 : track == 1 ? 1 : used;
+        for (size_t pos = 0; pos < used - 1; pos += step) {
+            size_t n = used - 1 - pos < step ? used - 1 - pos : step;
+            ret = ogg_opus_decoder_feed(&dec, stream + pos, n, on_pcm, NULL);
+            if (ret != OGG_OPUS_OK) {
+                fprintf(stderr, "selftest feed failed: %d opus=%d\n", ret, dec.last_error);
+                ogg_opus_decoder_free(&dec);
+                return 1;
+            }
+        }
+        ok &= !ogg_opus_decoder_complete(&dec);
+        ret = ogg_opus_decoder_feed(&dec, stream + used - 1, 1, on_pcm, NULL);
+        ok &= ret == OGG_OPUS_OK && ogg_opus_decoder_complete(&dec);
     }
     size_t skipped = (size_t)(((uint64_t)lookahead * out_rate) / 48000u);
-    size_t expected = (size_t)FRAMES * (FRAME_48K * out_rate / 48000u) - skipped;
-    int ok = dec.pages_seen == FRAMES + 2 && dec.packets_decoded == FRAMES && g_total == expected;
+    size_t expected = TRACKS * ((size_t)FRAMES * (FRAME_48K * out_rate / 48000u) - skipped);
+    ok &= dec.pages_seen == TRACKS * (FRAMES + 2) && dec.packets_decoded == TRACKS * FRAMES &&
+          g_total == expected && dec.samples_output == expected;
+    /* An unexpected serial change outside a BOS page is not a valid chain. */
+    stream[5] = 0;
+    stream[14] ^= 1;
+    ok &= ogg_opus_decoder_feed(&dec, stream, 47, on_pcm, NULL) == OGG_OPUS_ERR_OGG;
     printf("selftest: %d Hz pages=%u packets=%u samples=%zu (expected %zu, pre_skip_48k=%d) %s\n",
            out_rate, dec.pages_seen, dec.packets_decoded, g_total, expected, (int)lookahead, ok ? "PASS" : "FAIL");
     ogg_opus_decoder_free(&dec);

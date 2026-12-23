@@ -69,6 +69,10 @@ static bool configured(void)
 
 static esp_err_t on_http(esp_http_client_event_t *event)
 {
+    if (event->event_id == HTTP_EVENT_HEADERS_SENT) {
+        compatible_stream_t *stream = event->user_data;
+        stream->emit(NULL, stream->ctx);
+    }
     if (event->event_id == HTTP_EVENT_ON_DATA && event->data_len > 0 &&
         esp_http_client_get_status_code(event->client) == 200) {
         compatible_feed(event->user_data, event->data, event->data_len);

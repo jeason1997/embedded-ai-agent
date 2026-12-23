@@ -2,11 +2,13 @@
 #include "runtime.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
@@ -23,6 +25,22 @@ static int owner = -1;
 static bool claimed;
 static bool listening;
 static bool overflow;
+static bool interrupted;
+/* Two sample deadlines bound both the initial burst and sustained lead. */
+static int64_t play_until_us;
+static int64_t burst_until_us;
+/* Only the audio worker writes this block. Idle flushes it after join. */
+enum { PCM_BLOCK = AGENT_OUTPUT_HZ / 25 }; /* 40 ms */
+static int16_t output[PCM_BLOCK];
+static size_t pending;
+/* Only timings, never transcript or PCM data. Measure gaps on either
+ * side of the browser adapter without counting intentional pacing. */
+static struct {
+    int64_t previous_return;
+    int64_t input_gap;
+    int64_t ws_write;
+    unsigned blocks;
+} timing;
 
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[] asm("_binary_index_html_end");
@@ -57,7 +75,18 @@ static bool send_frame(int fd, uint8_t opcode, const void *data, size_t len)
 {
     if (fd < 0 || len > 65535) return false;
     uint8_t header[] = { 0x80 | opcode, len < 126 ? len : 126, len >> 8, len };
-    if (write_all(fd, header, len < 126 ? 2 : 4) && write_all(fd, data, len)) return true;
+    size_t hlen = len < 126 ? 2 : 4;
+    /* All callers hold lock. Send small frames in one TCP write: splitting
+     * each header and payload can pin two lwIP segments per audio packet. */
+    static uint8_t frame[4 + sizeof(output)];
+    if (len <= sizeof(frame) - hlen) {
+        memcpy(frame, header, hlen);
+        if (len) memcpy(frame + hlen, data, len);
+        if (write_all(fd, frame, hlen + len)) return true;
+    } else if (write_all(fd, header, hlen) && write_all(fd, data, len)) {
+        return true;
+    }
+    ESP_LOGW("web", "WebSocket write failed (%d)", errno);
     shutdown(fd, SHUT_RDWR);
     return false;
 }
@@ -84,7 +113,8 @@ static void capabilities(int fd)
     bool chat = agent_has_chat(a), speech = agent_has_speech(a);
     cJSON_AddBoolToObject(obj, "text", chat);
     cJSON_AddBoolToObject(obj, "image", chat && a->chat->image);
-    cJSON_AddBoolToObject(obj, "voice", chat && speech && a->speech->recognize && mic);
+    cJSON_AddBoolToObject(obj, "voice", chat && speech && a->speech->recognize);
+    cJSON_AddBoolToObject(obj, "interrupt", true);
     cJSON_AddBoolToObject(obj, "tts", speech && a->speech->synthesize);
     send_json(fd, obj);
 }
@@ -116,10 +146,31 @@ static bool send_event(int fd, agent_event_t kind, const char *value)
 static bool web_event(agent_event_t kind, const char *value, void *ctx)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (kind == AGENT_LISTENING) listening = true;
-    bool ok = owner >= 0 && send_event(owner, kind, value);
+    if (kind == AGENT_LISTENING && owner >= 0) {
+        /* Release the 32 KiB microphone buffer before chat and TTS coexist. */
+        mic = xStreamBufferCreate(32768, 1);
+        if (!mic) {
+            xSemaphoreGive(lock);
+            return false;
+        }
+        listening = true;
+    }
+    bool ok = owner >= 0;
+    if (kind == AGENT_IDLE && ok && pending && !interrupted) {
+        ok = send_frame(owner, HTTPD_WS_TYPE_BINARY, output, pending * sizeof(*output));
+    }
+    if (ok) ok = send_event(owner, kind, value);
     if (kind == AGENT_IDLE) {
+        if (timing.blocks) {
+            printf("[web] blocks=%u max_pcm_wait_ms=%u max_ws_write_ms=%u interrupted=%d\n",
+                   timing.blocks, (unsigned)(timing.input_gap / 1000),
+                   (unsigned)(timing.ws_write / 1000), interrupted);
+        }
         listening = false;
+        if (mic) {
+            vStreamBufferDelete(mic);
+            mic = NULL;
+        }
         claimed = false;
         owner = -1;
     }
@@ -127,20 +178,56 @@ static bool web_event(agent_event_t kind, const char *value, void *ctx)
     return ok;
 }
 
+static bool playback_interrupted(void *ctx)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool stop = interrupted || owner < 0;
+    xSemaphoreGive(lock);
+    return stop;
+}
+
 static bool play(const int16_t *pcm, size_t samples, void *ctx)
 {
+    int64_t received = esp_timer_get_time();
+    if (timing.previous_return && received - timing.previous_return > timing.input_gap)
+        timing.input_gap = received - timing.previous_return;
     while (samples) {
-        size_t n = samples > 480 ? 480 : samples;
-        xSemaphoreTake(lock, portMAX_DELAY);
-        bool ok = send_frame(owner, HTTPD_WS_TYPE_BINARY, pcm, n * sizeof(*pcm));
-        xSemaphoreGive(lock);
-        if (!ok) return false;
+        size_t n = PCM_BLOCK - pending;
+        if (n > samples) n = samples;
+        memcpy(output + pending, pcm, n * sizeof(*pcm));
         pcm += n;
         samples -= n;
-        /* Pace at ~1.25x for bounded receiver buffering. */
-        TickType_t delay = pdMS_TO_TICKS(n * 800 / AGENT_OUTPUT_HZ);
-        vTaskDelay(delay ? delay : 1);
+        pending += n;
+        if (pending < PCM_BLOCK) continue;
+        int64_t start = esp_timer_get_time();
+        xSemaphoreTake(lock, portMAX_DELAY);
+        bool ok = !interrupted && send_frame(owner, HTTPD_WS_TYPE_BINARY, output, sizeof(output));
+        xSemaphoreGive(lock);
+        int64_t elapsed = esp_timer_get_time() - start;
+        if (elapsed > timing.ws_write) timing.ws_write = elapsed;
+        timing.blocks++;
+        pending = 0;
+        if (!ok) return false;
+        /* A burst of 120 ms at 12 kHz is 2880 bytes. Then allow ~1.2x
+         * playback speed until the browser has a reserve of 1.6 s. Never
+         * catch up an entire stall at once: small unacked TCP segments can
+         * otherwise exhaust the C3 heap while both TLS streams are open. */
+        int64_t now = esp_timer_get_time();
+        int64_t duration = (int64_t)PCM_BLOCK * 1000000 / AGENT_OUTPUT_HZ;
+        if (play_until_us < now) play_until_us = now;
+        if (burst_until_us < now) burst_until_us = now;
+        play_until_us += duration;
+        burst_until_us += duration * 5 / 6;
+        int64_t due = play_until_us - 1600000;
+        if (burst_until_us - 100000 > due) due = burst_until_us - 100000;
+        while (now < due) {
+            if (playback_interrupted(ctx)) return false;
+            int wait_ms = (int)((due - now) / 1000);
+            vTaskDelay(pdMS_TO_TICKS(wait_ms > 19 ? 19 : wait_ms) + 1);
+            now = esp_timer_get_time();
+        }
     }
+    timing.previous_return = esp_timer_get_time();
     return true;
 }
 
@@ -172,6 +259,8 @@ static bool capture(agent_pcm_fn sink, void *sink_ctx, void *ctx)
     xSemaphoreTake(lock, portMAX_DELAY);
     listening = false;
     ok = ok && any && owner >= 0 && !overflow;
+    vStreamBufferDelete(mic);
+    mic = NULL;
     xSemaphoreGive(lock);
     return ok;
 }
@@ -199,14 +288,19 @@ static const char *submit(int fd, const char *type, cJSON *cmd)
     r.prompt.text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cmd, "text"));
     const agent_speech_t *speech = runtime_agent()->speech;
     r.tts = tts ? cJSON_IsTrue(tts) : agent_has_speech(runtime_agent()) && speech->synthesize;
-    const agent_frontend_t web = { .event = web_event, .play = play, .capture = capture };
+    const agent_frontend_t web = {
+        .event = web_event, .play = play, .capture = capture, .interrupted = playback_interrupted,
+    };
     const char *err = runtime_submit(&r, &web);
     if (!err) {
         claimed = true;
         owner = fd;
         overflow = false;
         listening = false;
-        if (mic) xStreamBufferReset(mic);
+        interrupted = false;
+        memset(&timing, 0, sizeof(timing));
+        play_until_us = burst_until_us = 0;
+        pending = 0;
     }
     return err;
 }
@@ -217,6 +311,10 @@ static void handle_command(int fd, const char *json)
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cmd, "type"));
     if (type && !strcmp(type, "capabilities")) {
         capabilities(fd);
+    } else if (type && !strcmp(type, "interrupt")) {
+        /* Only the owner can interrupt. The worker emits one final idle
+         * after the cloud session and all old audio have been released. */
+        if (fd == owner) interrupted = true;
     } else if (type && !strcmp(type, "stop")) {
         if (fd == owner) listening = false;
     } else {
@@ -244,6 +342,8 @@ static esp_err_t websocket(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
     if (req->method == HTTP_GET) {
+        /* The 40 ms audio blocks above are already batched. Keep new
+         * control messages and the last short block out of Nagle's queue. */
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         return ESP_OK;
@@ -281,11 +381,6 @@ esp_err_t web_start(void)
 {
     lock = xSemaphoreCreateMutex();
     if (!lock) return ESP_ERR_NO_MEM;
-    const agent_speech_t *speech = runtime_agent()->speech;
-    if (agent_has_chat(runtime_agent()) && agent_has_speech(runtime_agent()) && speech->recognize) {
-        mic = xStreamBufferCreate(32768, 1);
-        if (!mic) return ESP_ERR_NO_MEM;
-    }
     httpd_handle_t server;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 8080;
